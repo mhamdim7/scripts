@@ -2,11 +2,20 @@
 # Pretend adb for the tests: one phone, "Test Phone" (Google Pixel 9), on Wi-Fi at
 # 192.0.2.50 (an address reserved for documentation). State lives in $MOCK_STATE.
 # MOCK_USB=1 also shows a phone plugged in by USB; MOCK_PNG is the screenshot it sends.
+# MOCK_AUTOCONNECT=1 behaves like real adb: right after pairing it connects the phone
+# by itself, as adb-TEST123-AbCdEf._adb-tls-connect._tcp.
 S=${MOCK_STATE:?set MOCK_STATE}
 IP=192.0.2.50
+AUTO=adb-TEST123-AbCdEf._adb-tls-connect._tcp
 mkdir -p "$S"
 touch "$S/connected"
-[[ ${1:-} == -s ]] && shift 2
+SERIAL=""
+if [[ ${1:-} == -s ]]; then
+  SERIAL=$2
+  shift 2
+fi
+SERIALNO=TEST123
+[[ $SERIAL == TESTUSB01 ]] && SERIALNO=USB123
 
 case ${1:-} in
   start-server | kill-server) exit 0 ;;
@@ -29,6 +38,9 @@ case ${1:-} in
     want=$(cat "$S/qrsecret" 2>/dev/null || echo 123456)
     if [[ ${3:-} == "$want" ]]; then
       touch "$S/paired"
+      if [[ -n ${MOCK_AUTOCONNECT:-} ]] && ! grep -qxF "$AUTO" "$S/connected"; then
+        echo "$AUTO" >>"$S/connected"
+      fi
       echo "Successfully paired to $2 [guid=adb-TEST123-AbCdEf]"
     else
       echo "Failed: Wrong password or connection was dropped."
@@ -57,6 +69,12 @@ case ${1:-} in
     printf '[Warning] Multiple displays were found, but no display id was specified!\n'
     cat "${MOCK_PNG:?set MOCK_PNG}"
     ;;
-  shell) echo "google|Pixel_9|15|TEST123|76|2|Test Phone" ;;
+  shell)
+    if [[ ${2:-} == getprop && ${3:-} == ro.serialno ]]; then
+      echo "$SERIALNO"
+    else
+      echo "google|Pixel_9|15|$SERIALNO|76|2|Test Phone"
+    fi
+    ;;
   *) exit 0 ;;
 esac

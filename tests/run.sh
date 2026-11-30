@@ -93,6 +93,34 @@ expect "--forget removes it" 0 "Forgot 1 phone(s)"
 run "$A/adbconnect" --list
 expect "list is empty afterwards" 0 "No remembered phones yet"
 
+# ---------------------------------------------------------------- adb's own auto-connect
+# Real adb connects a paired phone by itself (NAME._adb-tls-connect._tcp). The tools
+# must reuse that connection and never leave the same phone connected twice.
+printf '\nauto-connect (same phone must never be connected twice)\n'
+export MOCK_STATE="$TMP/phone2" XDG_CONFIG_HOME="$TMP/config2" MOCK_AUTOCONNECT=1
+KNOWN="$XDG_CONFIG_HOME/adbtools/devices.tsv"
+AUTO=adb-TEST123-AbCdEf._adb-tls-connect._tcp
+wifi_count() { "$MOCKS/adb" devices | awk 'NR > 1 && ($1 ~ /:/ || $1 ~ /_adb-tls-connect/)' | wc -l; }
+
+run "$A/adbpair" -t 15
+expect "pairing works when adb connects by itself" 0 "Paired" "Wi-Fi  192.0.2.50:41234"
+check "…and the phone is connected once, through adb's own connection" \
+  test "$("$MOCKS/adb" devices | awk 'NR > 1 { print $1 }')" = "$AUTO"
+check "…remembered with its IP:PORT" grep -q $'\t192.0.2.50:41234\t' "$KNOWN"
+run "$A/adbconnect" -t 3
+expect "adbconnect reuses adb's connection" 0 "Connected to 192.0.2.50:41234"
+check "…still connected once" test "$(wifi_count)" -eq 1
+echo "192.0.2.50:41234" >>"$MOCK_STATE/connected" # the duplicate older versions left behind
+run "$A/adbconnect" -t 3
+expect "an existing duplicate is cleaned up" 0 "extra connection was dropped"
+check "…leaving only adb's own connection" test "$("$MOCKS/adb" devices | awk 'NR > 1 { print $1 }')" = "$AUTO"
+run "$A/adbconnect" --list
+expect "--list sees the auto-connected phone as connected" 0 "connected"
+echo "192.0.2.50:41234" >>"$MOCK_STATE/connected"
+run "$A/adbsnap" -o "$TMP/shot2.png"
+expect "adbsnap treats both connections as one phone (no 'which device?')" 0 "Snap!"
+unset MOCK_AUTOCONNECT
+
 # ---------------------------------------------------------------- install / uninstall
 printf '\ninstall.sh / uninstall.sh\n'
 export BIN_DIR="$TMP/bin"

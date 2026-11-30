@@ -37,6 +37,39 @@ list_devices() {
 
 is_wireless() { [[ $1 == *:* || $1 == *_adb-tls-connect* ]]; }
 
+# adb connects paired phones over Wi-Fi by itself, as NAME._adb-tls-connect._tcp
+is_auto_connected() { [[ $1 == *._adb-tls-connect* ]]; }
+
+serialno_of() { # serial -> the phone's hardware serial number (same for every connection to it)
+  adb -s "$1" shell getprop ro.serialno 2>/dev/null | tr -d '\r' || true
+}
+
+# If a phone is connected twice (adb's own Wi-Fi connection + an IP:PORT one),
+# drop the IP:PORT copy and keep adb's, which survives port changes.
+# DUPLICATE_OF[ip:port] = the connection it was a copy of.
+declare -A DUPLICATE_OF=()
+drop_duplicates() {
+  local s sn
+  local -a all
+  local -A auto=()
+  DUPLICATE_OF=()
+  mapfile -t all < <(list_devices | cut -f1)
+  for s in "${all[@]}"; do
+    is_auto_connected "$s" || continue
+    sn=$(serialno_of "$s")
+    [[ -n $sn ]] && auto[$sn]=$s
+  done
+  ((${#auto[@]})) || return 0
+  for s in "${all[@]}"; do
+    [[ $s == *:* ]] || continue
+    sn=$(serialno_of "$s")
+    if [[ -n $sn && -n ${auto[$sn]:-} ]]; then
+      adb disconnect "$s" >/dev/null 2>&1 || true
+      DUPLICATE_OF[$s]=${auto[$sn]}
+    fi
+  done
+}
+
 # Sets SERIAL. Uses $1, then $ANDROID_SERIAL, then asks if several are connected.
 # PICK_FILTER=usb limits the choice to phones plugged in by cable.
 pick_device() {
@@ -57,6 +90,25 @@ pick_device() {
     rows+=("$row")
   done < <(list_devices)
   n=${#rows[@]}
+  if ((n > 1)); then
+    # The same phone can show up twice (USB + Wi-Fi, or two Wi-Fi connections):
+    # list each phone once, preferring adb's own Wi-Fi connection.
+    local -A seen=()
+    local -a unique=()
+    local sn
+    for row in "${rows[@]}"; do is_auto_connected "${row%%$'\t'*}" && unique+=("$row"); done
+    for row in "${rows[@]}"; do is_auto_connected "${row%%$'\t'*}" || unique+=("$row"); done
+    rows=()
+    for row in "${unique[@]}"; do
+      sn=$(serialno_of "${row%%$'\t'*}")
+      if [[ -n $sn ]]; then
+        [[ -n ${seen[$sn]:-} ]] && continue
+        seen[$sn]=1
+      fi
+      rows+=("$row")
+    done
+    n=${#rows[@]}
+  fi
   if ((n == 0)); then
     [[ ${PICK_FILTER:-} == usb ]] && die "No phone plugged in by USB. Connect it with the cable (USB debugging on) and try again."
     die "No device connected. Plug in your phone with USB debugging on, or run ${BOLD}adbconnect${RESET} / ${BOLD}adbpair${RESET}."
@@ -120,10 +172,11 @@ battery_bar() { # level charging-status
   case $status in 2) printf ' ⚡ charging' ;; 5) printf ' ✨ full' ;; esac
 }
 
-device_card() { # serial
+device_card() { # serial [ip:port]
   device_info "$1"
-  local link="🔌 USB" model=""
-  is_wireless "$1" && link="📶 Wi-Fi  ${DIM}$1${RESET}"
+  local link="🔌 USB" model="" where=${2:-$1}
+  is_auto_connected "$where" && where="auto-connected by adb"
+  is_wireless "$1" && link="📶 Wi-Fi  ${DIM}${where}${RESET}"
   [[ $1 == emulator-* ]] && link="🖥️  Emulator"
   [[ $DEV_NAME != "$DEV_MODEL_NAME" ]] && model="$DEV_MODEL_NAME · "
   printf '\n  📱  %s%s%s %s· %sAndroid %s%s\n' "$BOLD" "$DEV_NAME" "$RESET" "$DIM" "$model" "${DEV_ANDROID:-?}" "$RESET"

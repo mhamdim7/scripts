@@ -48,25 +48,37 @@ adb start-server >/dev/null 2>&1 || true
 WIFI=$(wifi_name || true)
 CONNECTED=()
 
-after_connect() { # serial
-  device_card "$1"
-  save_device "$DEV_SERIALNO" "$DEV_LABEL" "$1"
+after_connect() { # serial ip:port
+  device_card "$1" "$2"
+  save_device "$DEV_SERIALNO" "$DEV_LABEL" "$2"
   CONNECTED+=("$1")
 }
 
-connect_one() { # host:port -> 0 when connected
-  local addr=$1 out
-  out=$(adb connect "$addr" 2>&1 || true)
-  if grep -qE '^(connected to|already connected)' <<<"$out"; then
-    ok "Connected to $addr"
-    after_connect "$addr"
-    return 0
-  elif grep -qiE 'authenticat|unauthorized' <<<"$out"; then
-    warn "$addr isn't paired with this computer yet. Run ${BOLD}adbpair${RESET} first."
+connect_one() { # host:port [announced-name] -> 0 when connected
+  local addr=$1 name=${2:-} out serial=""
+  [[ -n $name ]] || name=$(mdns_find _adb-tls-connect | awk -F'\t' -v a="$addr" '$2 == a { print $1; exit }')
+  if [[ -n $name ]] && list_devices | cut -f1 | grep -qxF -- "$name._adb-tls-connect._tcp"; then
+    # adb already connected this paired phone by itself: use that, don't connect twice
+    serial="$name._adb-tls-connect._tcp"
   else
-    warn "Couldn't connect to $addr: ${out:-no answer}"
+    out=$(adb connect "$addr" 2>&1 || true)
+    if grep -qE '^(connected to|already connected)' <<<"$out"; then
+      serial=$addr
+    elif grep -qiE 'authenticat|unauthorized' <<<"$out"; then
+      warn "$addr isn't paired with this computer yet. Run ${BOLD}adbpair${RESET} first."
+      return 1
+    else
+      warn "Couldn't connect to $addr: ${out:-no answer}"
+      return 1
+    fi
   fi
-  return 1
+  drop_duplicates
+  if ((${#DUPLICATE_OF[@]})); then
+    hint "(adb had already connected it by itself, so the extra connection was dropped)"
+    serial=${DUPLICATE_OF[$serial]:-$serial}
+  fi
+  ok "Connected to $addr"
+  after_connect "$serial" "$addr"
 }
 
 # Current connect address of a phone at this IP, from its Wi-Fi announcement
@@ -115,7 +127,7 @@ case $ACTION in
     fi
     say "🔎 Found ${#found[@]} phone(s) on ${WIFI:-the network}"
     for entry in "${found[@]}"; do
-      connect_one "${entry#*$'\t'}" || true
+      connect_one "${entry#*$'\t'}" "${entry%%$'\t'*}" || true
     done
     finish
     ;;
@@ -165,7 +177,7 @@ case $ACTION in
       if adb connect "$ip:5555" 2>&1 | grep -qE '^(connected to|already connected)'; then
         spin_stop
         ok "Connected over Wi-Fi: 🔌 ➜ 📶"
-        after_connect "$ip:5555"
+        after_connect "$ip:5555" "$ip:5555"
         say "✂️  ${BOLD}You can unplug the cable now.${RESET} ${DIM}(This mode lasts until the phone restarts.)${RESET}"
         finish
       fi
@@ -178,11 +190,16 @@ case $ACTION in
       say "No remembered phones yet. Pair one with ${BOLD}adbpair${RESET}."
       exit 0
     fi
-    mapfile -t live < <(list_devices | cut -f1)
+    # Match by the phone's serial number, so it counts however it's connected (USB, IP:PORT, auto)
+    declare -A live=()
+    while IFS= read -r s; do
+      sn=$(serialno_of "$s")
+      [[ -n $sn ]] && live[$sn]=1
+    done < <(list_devices | cut -f1)
     title "📇 Remembered phones"
-    while IFS=$'\t' read -r _ name addr seen; do
+    while IFS=$'\t' read -r serialno name addr seen; do
       state="${DIM}offline${RESET}"
-      for s in "${live[@]}"; do [[ $s == "$addr" ]] && state="${GREEN}● connected${RESET}"; done
+      [[ -n ${live[$serialno]:-} ]] && state="${GREEN}● connected${RESET}"
       printf '  📱 %-36s %s  %s%s · last seen %s%s\n' "$name" "$state" "$DIM" "$addr" "$seen" "$RESET"
     done <"$KNOWN_DEVICES"
     say ""
@@ -211,5 +228,6 @@ case $ACTION in
     done
     sound network-connectivity-lost
     say "📴 All Wi-Fi devices disconnected."
+    hint "adb may reconnect paired phones by itself while Wireless debugging is on. Turn it off on the phone to stay disconnected."
     ;;
 esac

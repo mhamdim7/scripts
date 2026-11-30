@@ -81,23 +81,27 @@ new_device() { # prints a connected device that wasn't there before
 }
 
 connect_after_pair() {
-  local deadline=$((SECONDS + 30)) addr="" serial=""
+  local deadline=$((SECONDS + 30)) grace=$((SECONDS + 6)) serial=""
+  CONNECTED_ADDR=""
   spin_start "Connecting over Wi-Fi…"
   while ((SECONDS < deadline)); do
-    # adb often connects on its own right after pairing
+    # The phone announces its connect address from the same IP it paired on
+    [[ -n $CONNECTED_ADDR ]] ||
+      CONNECTED_ADDR=$(mdns_find _adb-tls-connect | awk -F'\t' -v ip="$PAIR_IP:" 'index($2, ip) == 1 { print $2; exit }')
+    # adb normally connects a freshly paired phone by itself: give it a few seconds
     serial=$(new_device || true)
     [[ -n $serial ]] && break
-    # otherwise: the phone announces its connect port from the same IP
-    addr=$(mdns_find _adb-tls-connect | awk -F'\t' -v ip="$PAIR_IP:" 'index($2, ip) == 1 { print $2; exit }')
-    if [[ -n $addr ]] && adb connect "$addr" 2>&1 | grep -qE '^(connected to|already connected)'; then
-      serial=$addr
+    if ((SECONDS >= grace)) && [[ -n $CONNECTED_ADDR ]] &&
+      adb connect "$CONNECTED_ADDR" 2>&1 | grep -qE '^(connected to|already connected)'; then
+      serial=$CONNECTED_ADDR
       break
     fi
     sleep 1
   done
   spin_stop
   [[ -n $serial ]] || die "Paired, but couldn't connect yet. Run ${BOLD}adbconnect${RESET} in a moment."
-  CONNECTED=$serial
+  drop_duplicates
+  CONNECTED=${DUPLICATE_OF[$serial]:-$serial}
 }
 
 wait_for_pairing_service() { # name-to-match ("" = any phone in code mode)
@@ -156,8 +160,8 @@ case $MODE in
 esac
 
 connect_after_pair
-device_card "$CONNECTED"
-save_device "$DEV_SERIALNO" "$DEV_LABEL" "$CONNECTED"
+device_card "$CONNECTED" "$CONNECTED_ADDR"
+save_device "$DEV_SERIALNO" "$DEV_LABEL" "${CONNECTED_ADDR:-$CONNECTED}"
 sound complete
 notify "📡 $DEV_NAME is connected" "Paired for wireless debugging. Next time just run adbconnect." phone
 say "🎉 ${BOLD}All set!${RESET} $DEV_NAME is remembered. Next time, just run ${BOLD}adbconnect${RESET}."
