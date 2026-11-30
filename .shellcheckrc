@@ -1,0 +1,6 @@
+# Follow `source` lines, and find sourced files next to the script or at the repo root
+# (scripts live in topic/ and topic/lib/, so the root is up to two levels up).
+external-sources=true
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/..
+source-path=SCRIPTDIR/../..

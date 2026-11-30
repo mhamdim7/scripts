@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Pretend qrencode: instead of drawing, "the phone scans it": the pairing name and
+# password are handed to the pretend adb through $MOCK_STATE.
+payload=${*: -1}
+name=${payload#*S:} name=${name%%;*}
+secret=${payload#*P:} secret=${secret%%;*}
+printf '%s' "$name" >"${MOCK_STATE:?}/qrname"
+printf '%s' "$secret" >"$MOCK_STATE/qrsecret"
+printf '[QR code: %s]\n' "$payload"

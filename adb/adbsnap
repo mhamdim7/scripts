@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# adbsnap: grab your phone's screen straight into the clipboard. 📸
+set -euo pipefail
+APP_NAME="adbsnap"
+# shellcheck source=lib/adbtools.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/adbtools.sh"
+
+usage() {
+  cat <<EOF
+${BOLD}adbsnap${RESET}: grab your phone's screen straight into the clipboard 📸
+
+Usage: adbsnap [options]
+
+  ${BOLD}(no options)${RESET}       Screenshot → clipboard. Paste it anywhere with Ctrl+V.
+  -s, --save         Also save it to ~/Pictures/Screenshots
+  -o, --output FILE  Also save it to FILE
+  -t, --timer N      Count down N seconds first (go open that menu!)
+  -b, --burst        Burst mode: Enter = snap, q = quit (every shot is saved)
+  -d, --device SER   Use this device (otherwise asks when several are connected)
+      --open         Open the screenshot in your image viewer afterwards
+  -q, --quiet        No shutter sound, no notification
+  -h, --help         This help
+EOF
+}
+
+SAVE=0 OUTPUT="" TIMER=0 BURST=0 DEVICE="" OPEN=0
+while (($#)); do
+  case $1 in
+    -s|--save) SAVE=1 ;;
+    -o|--output) OUTPUT=${2:?--output needs a file name}; shift ;;
+    -t|--timer) TIMER=${2:?--timer needs seconds}; shift ;;
+    -b|--burst) BURST=1; SAVE=1 ;;
+    -d|--device) DEVICE=${2:?--device needs a serial}; shift ;;
+    --open) OPEN=1 ;;
+    -q|--quiet) QUIET=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "Unknown option: $1" ;;
+  esac
+  shift
+done
+[[ $TIMER =~ ^[0-9]+$ ]] || die "--timer needs a whole number of seconds"
+
+pick_device "$DEVICE"
+device_info "$SERIAL"
+mkdir -p "$ADBTOOLS_CACHE"
+LAST="$ADBTOOLS_CACHE/last.png"
+
+pictures_dir() {
+  local dir
+  dir=$(xdg-user-dir PICTURES 2>/dev/null || true)
+  printf '%s/Screenshots' "${dir:-$HOME/Pictures}"
+}
+
+copy_png() { # file
+  if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v wl-copy >/dev/null 2>&1; then
+    wl-copy --type image/png <"$1"
+  elif [[ -n ${DISPLAY:-} ]] && command -v xclip >/dev/null 2>&1; then
+    xclip -selection clipboard -t image/png -i "$1"
+  else
+    return 1
+  fi
+}
+
+png_size() { # file -> "WIDTHxHEIGHT" from the PNG header
+  local w h
+  read -r w h < <(od -An -tu1 -j16 -N8 "$1" | awk '{ print $1*16777216+$2*65536+$3*256+$4, $5*16777216+$6*65536+$7*256+$8 }')
+  printf '%s×%s' "$w" "$h"
+}
+
+countdown() {
+  local n
+  for ((n = $1; n > 0; n--)); do
+    printf '\r  %s%s%s… ' "$BOLD$MAGENTA" "$n" "$RESET"
+    sound audio-volume-change
+    sleep 1
+  done
+  printf '\r\e[K'
+}
+
+snap() { # -> sets SHOT (file path)
+  local raw offset
+  raw=$(mktemp "$ADBTOOLS_CACHE/raw.XXXXXX")
+  spin_start "Snapping ${DEV_NAME}…"
+  if ! adb -s "$SERIAL" exec-out screencap -p >"$raw" 2>/dev/null; then
+    rm -f "$raw"
+    die "Couldn't take the screenshot. Is the phone unlocked and connected?"
+  fi
+  spin_stop
+  # Phones/emulators with several displays print a warning before the PNG data: cut it off
+  # (GNU grep works line by line, so search for the 4 signature bytes only)
+  offset=$(LC_ALL=C command grep -obUaF $'\x89PNG' "$raw" | head -n1 | cut -d: -f1 || true)
+  if [[ -z $offset ]]; then
+    rm -f "$raw"
+    die "The phone didn't send an image (is the screen locked, or showing protected content?)."
+  fi
+  tail -c +"$((offset + 1))" "$raw" >"$LAST"
+  rm -f "$raw"
+  SHOT=$LAST
+}
+
+save_copy() { # dest-file (never overwrites: adds " (2)", " (3)"…)
+  local dest=$1 base n=2
+  mkdir -p "$(dirname "$dest")"
+  base=${dest%.png}
+  while [[ -e $dest ]]; do
+    dest="$base ($n).png"
+    n=$((n + 1))
+  done
+  cp "$SHOT" "$dest"
+  SAVED=$dest
+}
+
+shoot_once() {
+  local stamp size kb where
+  ((TIMER > 0)) && countdown "$TIMER"
+  snap
+  sound camera-shutter
+  SAVED=""
+  stamp=$(date '+%Y-%m-%d %H-%M-%S')
+  if [[ -n $OUTPUT ]]; then
+    mkdir -p "$(dirname "$OUTPUT")"
+    cp "$SHOT" "$OUTPUT"
+    SAVED=$OUTPUT
+  elif ((SAVE)); then
+    save_copy "$(pictures_dir)/${DEV_NAME//\//-} ${stamp}.png"
+  fi
+
+  size=$(png_size "$SHOT")
+  kb=$(( $(stat -c %s "$SHOT") / 1024 ))
+  if copy_png "$SHOT"; then
+    where="copied to clipboard ✨"
+  else
+    where="${YELLOW}couldn't reach the clipboard (needs wl-clipboard on Wayland or xclip on X11)${RESET}"
+  fi
+  printf '📸 %sSnap!%s %s %s· %s · %s KB%s → %s\n' "$BOLD" "$RESET" "$DEV_NAME" "$DIM" "$size" "$kb" "$RESET" "$where"
+  [[ -n $SAVED ]] && hint "saved: $SAVED"
+  notify "📸 Screenshot copied" "$DEV_NAME · $size${SAVED:+ · saved}" "${SAVED:-$SHOT}"
+  if ((OPEN)); then
+    xdg-open "${SAVED:-$SHOT}" >/dev/null 2>&1 &
+  fi
+  return 0
+}
+
+if ((BURST)); then
+  title "📸 Burst mode" "$DEV_NAME · Enter = snap, q = quit · every shot is saved to $(pictures_dir)"
+  count=0
+  while :; do
+    printf '%s[%d]%s ready ' "$DIM" "$count" "$RESET"
+    IFS= read -rsn1 key </dev/tty || break
+    printf '\r\e[K'
+    [[ $key == q || $key == Q ]] && break
+    shoot_once
+    count=$((count + 1))
+  done
+  printf '\r\e[K'
+  ok "$count shot(s) saved in $(pictures_dir). The last one is on your clipboard."
+else
+  shoot_once
+fi

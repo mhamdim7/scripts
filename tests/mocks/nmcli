@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Pretend nmcli: always on a Wi-Fi called TestNet.
+echo "yes:TestNet"

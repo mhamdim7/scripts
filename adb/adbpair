@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# adbpair: pair your phone for wireless debugging by scanning a QR code. 📡
+# Same thing Android Studio's "Pair devices using Wi-Fi" does, from the terminal.
+set -euo pipefail
+APP_NAME="adbpair"
+# shellcheck source=lib/adbtools.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/adbtools.sh"
+
+usage() {
+  cat <<EOF
+${BOLD}adbpair${RESET}: pair your phone for wireless debugging, no Android Studio needed 📡
+
+Usage:
+  adbpair                    Show a QR code and scan it with your phone
+  adbpair --code             Pair with the 6-digit code instead (no QR needed)
+  adbpair HOST:PORT CODE     Pair directly with the address and code the phone shows
+
+Options:
+  -m, --mirror               Open scrcpy as soon as the phone is connected
+  -t, --timeout N            Seconds to wait for the phone (default 120)
+  -h, --help                 This help
+
+You only pair once per phone. After that, just run ${BOLD}adbconnect${RESET}.
+EOF
+}
+
+MODE=qr MIRROR=0 TIMEOUT=120
+ARGS=()
+while (($#)); do
+  case $1 in
+    -c|--code) MODE=code ;;
+    -m|--mirror) MIRROR=1 ;;
+    -t|--timeout) TIMEOUT=${2:?--timeout needs seconds}; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) usage >&2; die "Unknown option: $1" ;;
+    *) ARGS+=("$1") ;;
+  esac
+  shift
+done
+[[ $TIMEOUT =~ ^[0-9]+$ ]] || die "--timeout needs a whole number of seconds"
+if ((${#ARGS[@]})); then
+  ((${#ARGS[@]} == 2)) || die "Direct pairing needs both: adbpair HOST:PORT CODE"
+  MODE=direct
+fi
+
+adb start-server >/dev/null 2>&1 || true
+WIFI=$(wifi_name || true)
+
+# Remember what is connected now, so we can spot the phone when it appears
+mapfile -t BEFORE < <(list_devices | cut -f1)
+
+phone_steps() { # last step text
+  say "${BOLD}On your phone:${RESET}"
+  say "  ${CYAN}1${RESET}  Join the same Wi-Fi as this computer${WIFI:+ ${DIM}(${WIFI})${RESET}}"
+  say "  ${CYAN}2${RESET}  Settings → Developer options → ${BOLD}Wireless debugging${RESET} → turn it on"
+  say "  ${CYAN}3${RESET}  $1"
+  say ""
+}
+
+pair_with() { # host:port secret
+  local out
+  spin_start "Pairing with $1…"
+  out=$(adb pair "$1" "$2" 2>&1 || true)
+  spin_stop
+  if ! grep -q 'Successfully paired' <<<"$out"; then
+    sound dialog-error
+    die "Pairing failed: ${out:-no answer from the phone}"
+  fi
+  ok "Paired! 🤝"
+  PAIR_IP=${1%:*}
+}
+
+new_device() { # prints a connected device that wasn't there before
+  local serial old
+  while IFS= read -r serial; do
+    for old in "${BEFORE[@]}"; do [[ $serial == "$old" ]] && continue 2; done
+    printf '%s\n' "$serial"
+    return 0
+  done < <(list_devices | cut -f1)
+  return 1
+}
+
+connect_after_pair() {
+  local deadline=$((SECONDS + 30)) addr="" serial=""
+  spin_start "Connecting over Wi-Fi…"
+  while ((SECONDS < deadline)); do
+    # adb often connects on its own right after pairing
+    serial=$(new_device || true)
+    [[ -n $serial ]] && break
+    # otherwise: the phone announces its connect port from the same IP
+    addr=$(mdns_find _adb-tls-connect | awk -F'\t' -v ip="$PAIR_IP:" 'index($2, ip) == 1 { print $2; exit }')
+    if [[ -n $addr ]] && adb connect "$addr" 2>&1 | grep -qE '^(connected to|already connected)'; then
+      serial=$addr
+      break
+    fi
+    sleep 1
+  done
+  spin_stop
+  [[ -n $serial ]] || die "Paired, but couldn't connect yet. Run ${BOLD}adbconnect${RESET} in a moment."
+  CONNECTED=$serial
+}
+
+wait_for_pairing_service() { # name-to-match ("" = any phone in code mode)
+  local want=$1 deadline=$((SECONDS + TIMEOUT)) found=""
+  local -a list
+  while ((SECONDS < deadline)); do
+    if [[ -n $want ]]; then
+      found=$(mdns_find _adb-tls-pairing | awk -F'\t' -v n="$want" '$1 == n { print $2; exit }')
+    else
+      mapfile -t list < <(mdns_find _adb-tls-pairing | grep -v '^adbpair-' || true)
+      ((${#list[@]})) && found=${list[0]#*$'\t'}
+    fi
+    [[ -n $found ]] && break
+    sleep 1
+  done
+  printf '%s' "$found"
+}
+
+case $MODE in
+  qr)
+    command -v qrencode >/dev/null 2>&1 ||
+      die "Drawing the QR code needs qrencode:  ${BOLD}sudo dnf install qrencode${RESET}   (or use: adbpair --code)"
+    NAME="adbpair-$(rand_str 6)"
+    SECRET=$(rand_str 10)
+    title "📡 adbpair" "wireless debugging, no Android Studio needed"
+    phone_steps "Tap ${BOLD}Pair device with QR code${RESET} and scan this:"
+    qrencode -t ANSIUTF8 -m 2 "WIFI:T:ADB;S:${NAME};P:${SECRET};;" | sed 's/^/    /'
+    say ""
+    spin_start "Waiting for your phone to scan… ${DIM}(Ctrl+C to cancel)${RESET}"
+    ADDR=$(wait_for_pairing_service "$NAME")
+    spin_stop
+    [[ -n $ADDR ]] || die "No phone scanned the code within ${TIMEOUT}s. Same Wi-Fi? Try again, or: adbpair --code"
+    ok "Phone found at $ADDR"
+    pair_with "$ADDR" "$SECRET"
+    ;;
+  code)
+    title "🔢 adbpair --code" "pair with the 6-digit code"
+    phone_steps "Tap ${BOLD}Pair device with pairing code${RESET} and keep that screen open"
+    spin_start "Looking for your phone on the network…"
+    ADDR=$(TIMEOUT=$((TIMEOUT < 30 ? TIMEOUT : 30)) wait_for_pairing_service "")
+    spin_stop
+    if [[ -n $ADDR ]]; then
+      ok "Found it at $ADDR"
+    else
+      warn "Couldn't find it automatically."
+      read -r -p "Type the IP address & port shown on the phone (like 192.168.1.23:37123): " ADDR </dev/tty
+      [[ $ADDR =~ ^[0-9a-fA-F.:]+:[0-9]+$ ]] || die "That doesn't look like IP:PORT."
+    fi
+    read -r -p "Enter the 6-digit Wi-Fi pairing code: " CODE </dev/tty
+    [[ $CODE =~ ^[0-9]{6}$ ]] || die "The code is 6 digits."
+    pair_with "$ADDR" "$CODE"
+    ;;
+  direct)
+    pair_with "${ARGS[0]}" "${ARGS[1]}"
+    ;;
+esac
+
+connect_after_pair
+device_card "$CONNECTED"
+save_device "$DEV_SERIALNO" "$DEV_LABEL" "$CONNECTED"
+sound complete
+notify "📡 $DEV_NAME is connected" "Paired for wireless debugging. Next time just run adbconnect." phone
+say "🎉 ${BOLD}All set!${RESET} $DEV_NAME is remembered. Next time, just run ${BOLD}adbconnect${RESET}."
+((MIRROR)) && launch_mirror "$CONNECTED"
+exit 0

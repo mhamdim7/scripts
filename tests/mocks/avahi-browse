@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Pretend avahi-browse: finds nothing, so the tests never look at the real network.
+exit 0

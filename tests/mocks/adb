@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Pretend adb for the tests: one phone, "Test Phone" (Google Pixel 9), on Wi-Fi at
+# 192.0.2.50 (an address reserved for documentation). State lives in $MOCK_STATE.
+# MOCK_USB=1 also shows a phone plugged in by USB; MOCK_PNG is the screenshot it sends.
+S=${MOCK_STATE:?set MOCK_STATE}
+IP=192.0.2.50
+mkdir -p "$S"
+touch "$S/connected"
+[[ ${1:-} == -s ]] && shift 2
+
+case ${1:-} in
+  start-server | kill-server) exit 0 ;;
+  devices)
+    echo "List of devices attached"
+    [[ -n ${MOCK_USB:-} ]] && echo "TESTUSB01              device usb:1-1 product:tokay model:Pixel_9 device:tokay transport_id:1"
+    while read -r d; do
+      [[ -n $d ]] && echo "$d          device product:tokay model:Pixel_9 device:tokay transport_id:2"
+    done <"$S/connected"
+    ;;
+  mdns)
+    echo "List of discovered mdns services"
+    if [[ -f $S/paired ]]; then
+      printf 'adb-TEST123-AbCdEf\t_adb-tls-connect._tcp\t%s:41234\n' "$IP"
+    elif [[ -f $S/qrname ]]; then
+      printf '%s\t_adb-tls-pairing._tcp\t%s:37001\n' "$(cat "$S/qrname")" "$IP"
+    fi
+    ;;
+  pair)
+    want=$(cat "$S/qrsecret" 2>/dev/null || echo 123456)
+    if [[ ${3:-} == "$want" ]]; then
+      touch "$S/paired"
+      echo "Successfully paired to $2 [guid=adb-TEST123-AbCdEf]"
+    else
+      echo "Failed: Wrong password or connection was dropped."
+      exit 1
+    fi
+    ;;
+  connect)
+    if [[ ! -f $S/paired ]]; then
+      echo "failed to authenticate to $2"
+      exit 1
+    fi
+    if grep -qxF "$2" "$S/connected"; then
+      echo "already connected to $2"
+    else
+      echo "$2" >>"$S/connected"
+      echo "connected to $2"
+    fi
+    ;;
+  disconnect)
+    grep -vxF "${2:-}" "$S/connected" >"$S/connected.tmp" || true
+    mv "$S/connected.tmp" "$S/connected"
+    echo "disconnected ${2:-everything}"
+    ;;
+  exec-out)
+    # Like a phone with two displays: a warning comes before the PNG data
+    printf '[Warning] Multiple displays were found, but no display id was specified!\n'
+    cat "${MOCK_PNG:?set MOCK_PNG}"
+    ;;
+  shell) echo "google|Pixel_9|15|TEST123|76|2|Test Phone" ;;
+  *) exit 0 ;;
+esac

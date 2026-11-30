@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# adbconnect: find your paired phones on the Wi-Fi and connect to them. 📶
+set -euo pipefail
+APP_NAME="adbconnect"
+# shellcheck source=lib/adbtools.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/adbtools.sh"
+
+usage() {
+  cat <<EOF
+${BOLD}adbconnect${RESET}: find your phones on the Wi-Fi and connect 📶
+
+Usage:
+  adbconnect                 Find paired phones on this Wi-Fi and connect to them
+  adbconnect NAME            Connect to a remembered phone (part of its name is enough)
+  adbconnect IP[:PORT]       Connect to an address
+
+Options:
+  -u, --usb                  Phone on a USB cable? Move it to Wi-Fi (no pairing needed), then unplug
+  -m, --mirror               Open scrcpy after connecting
+  -l, --list                 Show remembered phones
+      --forget NAME          Forget a remembered phone
+  -x, --off                  Disconnect all Wi-Fi devices
+  -t, --timeout N            Seconds to search the network (default 10)
+  -h, --help                 This help
+
+First time with a phone? Run ${BOLD}adbpair${RESET} once.
+EOF
+}
+
+ACTION=scan MIRROR=0 TIMEOUT=10 TARGET=""
+while (($#)); do
+  case $1 in
+    -u|--usb) ACTION=usb ;;
+    -m|--mirror) MIRROR=1 ;;
+    -l|--list) ACTION=list ;;
+    --forget) ACTION=forget; TARGET=${2:?--forget needs a name}; shift ;;
+    -x|--off) ACTION=off ;;
+    -t|--timeout) TIMEOUT=${2:?--timeout needs seconds}; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) usage >&2; die "Unknown option: $1" ;;
+    *) ACTION=target; TARGET=$1 ;;
+  esac
+  shift
+done
+[[ $TIMEOUT =~ ^[0-9]+$ ]] || die "--timeout needs a whole number of seconds"
+
+adb start-server >/dev/null 2>&1 || true
+WIFI=$(wifi_name || true)
+CONNECTED=()
+
+after_connect() { # serial
+  device_card "$1"
+  save_device "$DEV_SERIALNO" "$DEV_LABEL" "$1"
+  CONNECTED+=("$1")
+}
+
+connect_one() { # host:port -> 0 when connected
+  local addr=$1 out
+  out=$(adb connect "$addr" 2>&1 || true)
+  if grep -qE '^(connected to|already connected)' <<<"$out"; then
+    ok "Connected to $addr"
+    after_connect "$addr"
+    return 0
+  elif grep -qiE 'authenticat|unauthorized' <<<"$out"; then
+    warn "$addr isn't paired with this computer yet. Run ${BOLD}adbpair${RESET} first."
+  else
+    warn "Couldn't connect to $addr: ${out:-no answer}"
+  fi
+  return 1
+}
+
+# Current connect address of a phone at this IP, from its Wi-Fi announcement
+address_for_ip() {
+  mdns_find _adb-tls-connect | awk -F'\t' -v ip="$1:" 'index($2, ip) == 1 { print $2; exit }'
+}
+
+finish() {
+  if ((${#CONNECTED[@]} == 0)); then
+    sound dialog-error
+    exit 1
+  fi
+  sound network-connectivity-established
+  if ((${#CONNECTED[@]} == 1)); then
+    notify "📶 $DEV_NAME connected" "Wireless debugging over ${WIFI:-Wi-Fi}" phone
+  else
+    notify "📶 ${#CONNECTED[@]} devices connected" "Wireless debugging over ${WIFI:-Wi-Fi}" phone
+  fi
+  if ((MIRROR)); then
+    device_info "${CONNECTED[0]}"
+    launch_mirror "${CONNECTED[0]}"
+  fi
+  exit 0
+}
+
+case $ACTION in
+  scan)
+    spin_start "Looking for phones on ${WIFI:-the network}… ${DIM}(Wireless debugging must be on)${RESET}"
+    deadline=$((SECONDS + TIMEOUT))
+    found=()
+    while ((SECONDS < deadline)); do
+      mapfile -t found < <(mdns_find _adb-tls-connect)
+      # give a second phone a moment to show up once the first one appears
+      ((${#found[@]})) && ((SECONDS >= 2)) && break
+      sleep 1
+    done
+    spin_stop
+    if ((${#found[@]} == 0)); then
+      oops "No phone found on ${WIFI:-this network}."
+      hint "• On the phone: Developer options → Wireless debugging must be ON"
+      hint "• Phone and computer on the same Wi-Fi?"
+      hint "• Never paired this phone? Run: adbpair"
+      hint "• Phone on a USB cable? Run: adbconnect --usb"
+      sound dialog-error
+      exit 1
+    fi
+    say "🔎 Found ${#found[@]} phone(s) on ${WIFI:-the network}"
+    for entry in "${found[@]}"; do
+      connect_one "${entry#*$'\t'}" || true
+    done
+    finish
+    ;;
+
+  target)
+    addr=""
+    if [[ $TARGET =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?$ ]]; then
+      if [[ $TARGET == *:* ]]; then
+        addr=$TARGET
+      else
+        spin_start "Looking for $TARGET on the network…"
+        addr=$(address_for_ip "$TARGET" || true)
+        spin_stop
+        addr=${addr:-$TARGET:5555}
+      fi
+    else
+      [[ -s $KNOWN_DEVICES ]] || die "No remembered phones yet. Pair one with adbpair, or connect with adbconnect --usb."
+      row=$(awk -F'\t' -v q="${TARGET,,}" 'index(tolower($2), q) || tolower($1) == q { r = $0 } END { print r }' "$KNOWN_DEVICES")
+      [[ -n $row ]] || die "No remembered phone matches \"$TARGET\". See: adbconnect --list"
+      IFS=$'\t' read -r _ name last _ <<<"$row"
+      say "📱 $name"
+      if [[ $last =~ ^([0-9.]+):[0-9]+$ ]]; then
+        spin_start "Looking for it on ${WIFI:-the network}…"
+        addr=$(address_for_ip "${BASH_REMATCH[1]}" || true)
+        spin_stop
+        addr=${addr:-$last}
+      else
+        # remembered by its network name: find any announced address for it
+        addr=$(mdns_find _adb-tls-connect | awk -F'\t' -v n="${last%%._adb-tls-connect*}" '$1 == n { print $2; exit }')
+        [[ -n $addr ]] || die "$name isn't announcing itself. Is Wireless debugging on?"
+      fi
+    fi
+    connect_one "$addr" || true
+    finish
+    ;;
+
+  usb)
+    PICK_FILTER=usb pick_device ""
+    device_info "$SERIAL"
+    say "🔌 $DEV_NAME is on the cable. Moving it to Wi-Fi…"
+    ip=$(adb -s "$SERIAL" shell ip -f inet addr show wlan0 2>/dev/null | awk '/inet / { split($2, a, "/"); print a[1]; exit }' | tr -d '\r')
+    [[ -n $ip ]] || die "$DEV_NAME isn't on Wi-Fi. Connect it to ${WIFI:-your Wi-Fi} first."
+    adb -s "$SERIAL" tcpip 5555 >/dev/null 2>&1 || die "The phone refused to switch to Wi-Fi mode."
+    spin_start "Reaching $ip over Wi-Fi…"
+    for _ in 1 2 3 4 5 6 7 8; do
+      sleep 1
+      if adb connect "$ip:5555" 2>&1 | grep -qE '^(connected to|already connected)'; then
+        spin_stop
+        ok "Connected over Wi-Fi: 🔌 ➜ 📶"
+        after_connect "$ip:5555"
+        say "✂️  ${BOLD}You can unplug the cable now.${RESET} ${DIM}(This mode lasts until the phone restarts.)${RESET}"
+        finish
+      fi
+    done
+    die "Couldn't reach $ip:5555. Same Wi-Fi as this computer?"
+    ;;
+
+  list)
+    if [[ ! -s $KNOWN_DEVICES ]]; then
+      say "No remembered phones yet. Pair one with ${BOLD}adbpair${RESET}."
+      exit 0
+    fi
+    mapfile -t live < <(list_devices | cut -f1)
+    title "📇 Remembered phones"
+    while IFS=$'\t' read -r _ name addr seen; do
+      state="${DIM}offline${RESET}"
+      for s in "${live[@]}"; do [[ $s == "$addr" ]] && state="${GREEN}● connected${RESET}"; done
+      printf '  📱 %-36s %s  %s%s · last seen %s%s\n' "$name" "$state" "$DIM" "$addr" "$seen" "$RESET"
+    done <"$KNOWN_DEVICES"
+    say ""
+    ;;
+
+  forget)
+    [[ -s $KNOWN_DEVICES ]] || die "No remembered phones."
+    before=$(wc -l <"$KNOWN_DEVICES")
+    tmp=$(mktemp)
+    awk -F'\t' -v q="${TARGET,,}" '!(index(tolower($2), q) || tolower($1) == q)' "$KNOWN_DEVICES" >"$tmp"
+    mv "$tmp" "$KNOWN_DEVICES"
+    gone=$((before - $(wc -l <"$KNOWN_DEVICES")))
+    ((gone)) || die "No remembered phone matches \"$TARGET\"."
+    ok "Forgot $gone phone(s). 👋"
+    ;;
+
+  off)
+    mapfile -t wireless < <(list_devices | cut -f1 | while read -r s; do is_wireless "$s" && echo "$s"; done)
+    if ((${#wireless[@]} == 0)); then
+      say "No Wi-Fi devices connected."
+      exit 0
+    fi
+    for s in "${wireless[@]}"; do
+      adb disconnect "$s" >/dev/null 2>&1 || true
+      ok "Disconnected $s"
+    done
+    sound network-connectivity-lost
+    say "📴 All Wi-Fi devices disconnected."
+    ;;
+esac
