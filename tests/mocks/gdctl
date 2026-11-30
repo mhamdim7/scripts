@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Pretend gdctl (GNOME display settings): one 1920×1080 screen, scale $MOCK_SCALE (default 1).
+cat <<EOF
+Monitors:
+└──Monitor TEST-1
+   ├──Current mode
+   │   └──1920x1080@60.000
+
+Logical monitors:
+└──Logical monitor #1
+   ├──Scale: ${MOCK_SCALE:-1.0}
+EOF

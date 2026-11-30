@@ -24,8 +24,26 @@ hint()  { printf '  %s%s%s\n' "$DIM" "$*" "$RESET"; }
 die()   { spin_stop; oops "$*"; exit 1; }
 title() { printf '\n%s%s%s %s%s%s\n\n' "$BOLD" "$1" "$RESET" "$DIM" "${2:-}" "$RESET"; }
 
-# True when we can ask the user something on a terminal
-has_tty() { (exec </dev/tty) 2>/dev/null; }
+# True when we can ask the user something on a terminal (NO_PROMPT=1 says never ask)
+has_tty() { [[ -z ${NO_PROMPT:-} ]] && (exec </dev/tty) 2>/dev/null; }
+
+# choose "Question?" item... → prints the number (1-based) of the item picked.
+# The menu goes to stderr, so it works inside $(...). Needs a terminal.
+choose() {
+  local question=$1 i answer
+  shift
+  (($#)) || return 1
+  printf '%s%s%s\n' "$BOLD" "$question" "$RESET" >&2
+  for ((i = 1; i <= $#; i++)); do
+    printf '  %s%d%s) %s\n' "$CYAN" "$i" "$RESET" "${!i}" >&2
+  done
+  read -r -p "Pick [1]: " answer </dev/tty || answer=""
+  answer=${answer:-1}
+  if ! [[ $answer =~ ^[0-9]+$ ]] || ((answer < 1 || answer > $#)); then
+    return 1
+  fi
+  printf '%s\n' "$answer"
+}
 
 # ------------------------------------------------------------------ spinner
 SPIN_PID=""

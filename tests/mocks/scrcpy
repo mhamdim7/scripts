@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Pretend scrcpy: --list-apps prints a few apps; otherwise it records how it was
+# started (in $MOCK_STATE) and "runs" for a couple of seconds.
+# MOCK_SCRCPY_FAIL=1 makes it fail right away, like a real start error.
+if [[ " $* " == *" --list-apps "* ]]; then
+  echo "[server] INFO: List of apps:"
+  printf ' * %-30s %s\n' "Settings" com.android.settings "Phone" com.example.dialer
+  printf ' - %-30s %s\n' "Notes" com.example.notes "Maps" com.example.maps \
+    "Music Player" com.example.music "Music Studio" com.example.studio
+  exit 0
+fi
+printf '%s\n' "$@" >"${MOCK_STATE:?}/scrcpy.args"
+echo "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=${SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY:-}" >"$MOCK_STATE/scrcpy.env"
+if [[ -n ${MOCK_SCRCPY_FAIL:-} ]]; then
+  echo "ERROR: Could not start app"
+  exit 1
+fi
+sleep "${MOCK_SCRCPY_RUN:-2}"

@@ -28,6 +28,12 @@ check() { # name command...   (passes when the command succeeds)
   OUT="(check: $*)"
   expect "$name" 0
 }
+refute() { # name command...  (passes when the command fails)
+  local name=$1; shift
+  if "$@" >/dev/null 2>&1; then STATUS=1; else STATUS=0; fi
+  OUT="(should have failed: $*)"
+  expect "$name" 0
+}
 
 # ---------------------------------------------------------------- lint
 printf '\nShellCheck\n'
@@ -46,7 +52,7 @@ fi
 
 # ---------------------------------------------------------------- test environment
 export XDG_CONFIG_HOME="$TMP/config" XDG_CACHE_HOME="$TMP/cache" MOCK_STATE="$TMP/phone"
-export ADB="$MOCKS/adb" PATH="$MOCKS:$PATH" QUIET=1 NO_COLOR=1 WAYLAND_DISPLAY="" DISPLAY=""
+export ADB="$MOCKS/adb" PATH="$MOCKS:$PATH" QUIET=1 NO_COLOR=1 NO_PROMPT=1 WAYLAND_DISPLAY="" DISPLAY=""
 unset ANDROID_SERIAL MOCK_USB
 # A 1×1 PNG stands in for the phone's screen
 export MOCK_PNG="$TMP/screen.png"
@@ -121,14 +127,66 @@ run "$A/adbsnap" -o "$TMP/shot2.png"
 expect "adbsnap treats both connections as one phone (no 'which device?')" 0 "Snap!"
 unset MOCK_AUTOCONNECT
 
+# ---------------------------------------------------------------- adbmirror
+# Screen: 1920×1080 at 100% (tests/mocks/gdctl). Starting sizes are fitted to it:
+# portrait 472×840, square 728×728, landscape 1496×840, at 160 dpi.
+printf '\nadbmirror\n'
+export MOCK_STATE="$TMP/phone3" XDG_CONFIG_HOME="$TMP/config3" MOCK_USB=1 ADBMIRROR_CHECK_SECONDS=1
+unset MOCK_AUTOCONNECT
+ARGS="$MOCK_STATE/scrcpy.args"
+has_arg() { grep -qxF -- "$1" "$ARGS"; }
+
+run "$A/adbmirror"
+expect "mirrors the app that's open on the phone" 0 "Notes from Test Phone" "472×840 portrait" "160 dpi"
+check "…on its own virtual screen, sized to fit the desktop" has_arg "--new-display=472x840/160"
+check "…starting that app" has_arg "--start-app=com.example.notes"
+check "…resizing live with the window" has_arg "--flex-display"
+check "…and giving the app back to the phone on close" has_arg "--no-vd-destroy-content"
+MOCK_ROTATION=1 run "$A/adbmirror"
+expect "landscape when the app is showing landscape" 0 "1496×840 landscape"
+run "$A/adbmirror" maps -q
+expect "opens an app by name, square" 0 "Maps from Test Phone" "728×728 square"
+check "…starting Maps" has_arg "--start-app=com.example.maps"
+run "$A/adbmirror" maps
+expect "remembers the shape picked for that app" 0 "728×728 square"
+run "$A/adbmirror" music studio
+expect "names with spaces work without quotes" 0 "Music Studio"
+run "$A/adbmirror" music
+expect "several matches + no terminal → takes the best one" 0 "Music Player"
+run "$A/adbmirror" com.example.studio
+expect "exact package name works" 0 "Music Studio"
+run "$A/adbmirror" whatsapp
+expect "unknown app → clear error" 1 "No app on Test Phone matches"
+MOCK_FRONT=com.example.launcher run "$A/adbmirror"
+expect "home screen → suggests recent apps" 1 "No app is open" "Recent ones: Maps, Notes"
+run "$A/adbmirror" --screen
+expect "--screen mirrors the whole phone" 0 "Mirroring the whole screen"
+refute "…without a virtual screen" has_arg "--new-display=472x840/160"
+run "$A/adbmirror" notes --fixed --kill --top --no-audio -- --max-fps=30
+expect "options: fixed, kill, top, no audio" 0 "Fixed size" "close the app"
+refute "…--fixed: no live resizing" has_arg "--flex-display"
+refute "…--kill: app closes with the window" has_arg "--no-vd-destroy-content"
+check "…--top" has_arg "--always-on-top"
+check "…--no-audio" has_arg "--no-audio"
+check "…options after -- go to scrcpy" has_arg "--max-fps=30"
+MOCK_SCALE=2.0 WAYLAND_DISPLAY=wayland-test run "$A/adbmirror" notes --size 800x1400
+expect "200% desktop: custom size" 0 "800×1400"
+check "…at 320 dpi, so text matches the desktop" has_arg "--new-display=800x1400/320"
+check "…with real pixels (SDL 1:1 on Wayland)" grep -qx "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=1" "$MOCK_STATE/scrcpy.env"
+MOCK_SCRCPY_FAIL=1 run "$A/adbmirror" notes
+expect "scrcpy start error is shown" 1 "scrcpy stopped right away" "Could not start app"
+run "$A/adbmirror" --apps mus
+expect "--apps lists matching apps" 0 "Music Player" "com.example.studio"
+unset MOCK_USB
+
 # ---------------------------------------------------------------- install / uninstall
 printf '\ninstall.sh / uninstall.sh\n'
 export BIN_DIR="$TMP/bin"
 run "$ROOT/install.sh"
-expect "links every command" 0 "Linked 3 command(s)"
+expect "links every command" 0 "Linked 4 command(s)"
 check "adbsnap link points into the repo" test "$(readlink -f "$BIN_DIR/adbsnap")" = "$A/adbsnap"
 run "$ROOT/uninstall.sh"
-expect "removes the links again" 0 "Removed 3 link(s)"
+expect "removes the links again" 0 "Removed 4 link(s)"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))
