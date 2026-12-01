@@ -141,7 +141,10 @@ expect "mirrors the app that's open on the phone" 0 "Notes from Test Phone" "472
 check "…on its own virtual screen, sized to fit the desktop" has_arg "--new-display=472x840/160"
 check "…starting that app" has_arg "--start-app=com.example.notes"
 check "…resizing live with the window" has_arg "--flex-display"
-check "…and giving the app back to the phone on close" has_arg "--no-vd-destroy-content"
+check "…giving the app back to the phone on close" has_arg "--no-vd-destroy-content"
+check "…phone screen dark" has_arg "--turn-screen-off"
+check "…phone kept awake (longer screen timeout while mirroring)" has_arg "--screen-off-timeout=3600"
+check "…and while charging" has_arg "--stay-awake"
 MOCK_ROTATION=1 run "$A/adbmirror"
 expect "landscape when the app is showing landscape" 0 "1496×840 landscape"
 run "$A/adbmirror" maps -q
@@ -149,6 +152,8 @@ expect "opens an app by name, square" 0 "Maps from Test Phone" "728×728 square"
 check "…starting Maps" has_arg "--start-app=com.example.maps"
 run "$A/adbmirror" maps
 expect "remembers the shape picked for that app" 0 "728×728 square"
+run "$A/adbmirror" maps -p
+expect "-p goes back to phone-shaped" 0 "472×840 portrait"
 run "$A/adbmirror" music studio
 expect "names with spaces work without quotes" 0 "Music Studio"
 run "$A/adbmirror" music
@@ -157,33 +162,75 @@ run "$A/adbmirror" com.example.studio
 expect "exact package name works" 0 "Music Studio"
 run "$A/adbmirror" whatsapp
 expect "unknown app → clear error" 1 "No app on Test Phone matches"
+MOCK_NEW_APP=1 run "$A/adbmirror" camera
+expect "a newly installed app is found (app list re-read)" 0 "Camera from Test Phone"
 MOCK_FRONT=com.example.launcher run "$A/adbmirror"
 expect "home screen → suggests recent apps" 1 "No app is open" "Recent ones: Maps, Notes"
-run "$A/adbmirror" --screen
-expect "--screen mirrors the whole phone" 0 "Mirroring the whole screen"
-refute "…without a virtual screen" has_arg "--new-display=472x840/160"
-run "$A/adbmirror" notes --fixed --kill --top --no-audio -- --max-fps=30
-expect "options: fixed, kill, top, no audio" 0 "Fixed size" "close the app"
-refute "…--fixed: no live resizing" has_arg "--flex-display"
-refute "…--kill: app closes with the window" has_arg "--no-vd-destroy-content"
-check "…--top" has_arg "--always-on-top"
+run "$A/adbmirror" notes -c
+expect "-c: just the app" 0 "Just the app, no bars"
+check "…no Android bars on the virtual screen" has_arg "--no-vd-system-decorations"
+run "$A/adbmirror" notes -- --no-audio --always-on-top
+expect "options after -- go to scrcpy" 0 "Notes from Test Phone"
 check "…--no-audio" has_arg "--no-audio"
-check "…options after -- go to scrcpy" has_arg "--max-fps=30"
-MOCK_SCALE=2.0 WAYLAND_DISPLAY=wayland-test run "$A/adbmirror" notes --size 800x1400
-expect "200% desktop: custom size" 0 "800×1400"
-check "…at 320 dpi, so text matches the desktop" has_arg "--new-display=800x1400/320"
+check "…--always-on-top" has_arg "--always-on-top"
+MOCK_SCALE=2.0 WAYLAND_DISPLAY=wayland-test run "$A/adbmirror" notes
+expect "200% desktop: 320 dpi, so text matches the desktop" 0 "320 dpi"
+check "…on the virtual screen, widened to 380 dp" has_arg "--new-display=760x840/320"
 check "…with real pixels (SDL 1:1 on Wayland)" grep -qx "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=1" "$MOCK_STATE/scrcpy.env"
+ADBMIRROR_DPI=400 run "$A/adbmirror" notes
+expect "ADBMIRROR_DPI picks another density" 0 "400 dpi"
+check "…and keeps the window at least 380 dp wide" has_arg "--new-display=952x840/400"
+MOCK_LOCKED=1 ADBMIRROR_UNLOCK_SECONDS=2 run "$A/adbmirror" notes
+expect "locked phone → asks to unlock it first" 1 "Unlock Test Phone once" "still locked"
 MOCK_SCRCPY_FAIL=1 run "$A/adbmirror" notes
 expect "scrcpy start error is shown" 1 "scrcpy stopped right away" "Could not start app"
-run "$A/adbmirror" --apps mus
-expect "--apps lists matching apps" 0 "Music Player" "com.example.studio"
 MOCK_SECURE=com.example.bank run "$A/adbmirror" bank
 expect "an app that blocks capture (FLAG_SECURE) gets an explanation" 0 "Bank protects its screen" "black"
 MOCK_SECURE=com.example.bank run "$A/adbmirror" notes
 refute "…normal apps don't" grep -q "protects its screen" <<<"$OUT"
+
+run "$A/adbmirror" --desktop
+expect "--desktop opens the phone's desktop, wide" 0 "Desktop of Test Phone" "1496×840 landscape" "screen is dark"
+refute "…with no app started" grep -q -- "--start-app" "$ARGS"
+check "…phone screen dark" has_arg "--turn-screen-off"
+run "$A/adbmirror" --desktop -q
+expect "--desktop -q: square" 0 "728×728 square"
+run "$A/adbmirror" --desktop
+expect "…the desktop remembers its own shape" 0 "728×728 square"
+run "$A/adbmirror" --desktop -c
+expect "--desktop -c → clear error" 1 "can't be clean"
+
+MOCK_SCALE=2.0 WAYLAND_DISPLAY=wayland-test run "$A/adbmirror" --screen
+expect "--screen mirrors the whole phone, as it is" 0 "Mirroring the whole screen"
+check "…scaled like any other window on a 200% desktop (no real-pixel mode)" grep -qx "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=" "$MOCK_STATE/scrcpy.env"
+refute "…no virtual screen" grep -q -- "--new-display" "$ARGS"
+refute "…phone screen stays on" has_arg "--turn-screen-off"
 MOCK_SECURE=com.example.notes run "$A/adbmirror" --screen
-expect "…also when mirroring the whole screen" 0 "Notes protects its screen"
-unset MOCK_USB
+expect "…warns about apps that block capture" 0 "Notes protects its screen"
+run "$A/adbmirror" --size 800x1400
+expect "removed options give a clear error" 1 "Unknown option: --size"
+
+# The timer: after the phone itself is used and left alone, darken it again
+printf '\nadbmirror: phone goes dark again after use\n'
+export MOCK_STATE="$TMP/phone4" XDG_CONFIG_HOME="$TMP/config4" ADBMIRROR_IDLE_SECONDS=1
+HELPER="$MOCK_STATE/helper.args"
+wait_for() { # condition seconds
+  local i
+  for ((i = 0; i < $2 * 5; i++)); do eval "$1" && return 0; sleep 0.2; done
+  return 1
+}
+MOCK_TOUCH=touch MOCK_SCRCPY_RUN=7 run "$A/adbmirror" notes
+expect "the message explains it" 0 "goes dark again by itself"
+# shellcheck disable=SC2016  # the condition is evaluated later, on each try
+check "phone touched, then left alone → dark again" wait_for '[[ -s $HELPER ]]' 8
+check "…through an invisible scrcpy connection (--turn-screen-off)" grep -qx -- "--turn-screen-off" "$HELPER"
+# shellcheck disable=SC2016
+check "…which ends when the window closes" wait_for '! kill -0 "$(cat "$MOCK_STATE/helper.pid")" 2>/dev/null' 12
+rm -f "$HELPER"
+MOCK_TOUCH=sensor MOCK_SCRCPY_RUN=5 run "$A/adbmirror" notes
+# shellcheck disable=SC2016
+refute "a sensor event alone doesn't count as using the phone" wait_for '[[ -s $HELPER ]]' 5
+unset MOCK_USB ADBMIRROR_IDLE_SECONDS
 
 # ---------------------------------------------------------------- install / uninstall
 printf '\ninstall.sh / uninstall.sh\n'

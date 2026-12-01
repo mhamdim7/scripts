@@ -77,6 +77,19 @@ case ${1:-} in
         printf '  ResumedActivity: ActivityRecord{1a2b3c u0 %s/.MainActivity t42}\n' "${MOCK_FRONT:-com.example.notes}" ;;
       *"resolve-activity"*)
         printf 'priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\ncom.example.launcher/.Home\n' ;;
+      *"getevent -pl"*) # input devices: touchscreen, power keys, a light sensor
+        printf 'add device 1: /dev/input/event4\n  name:     "test_touchscreen"\n  events:\n    ABS (0003): ABS_MT_POSITION_X\n'
+        printf 'add device 2: /dev/input/event1\n  name:     "test-power-keys"\n  events:\n    KEY (0001): KEY_POWER\n'
+        printf 'add device 3: /dev/input/event9\n  name:     "test_light_sensor"\n  events:\n    ABS (0003): ABS_MISC\n' ;;
+      "getevent -q") # MOCK_TOUCH=touch: someone touches the phone; =sensor: only a sensor reports
+        case ${MOCK_TOUCH:-} in
+          touch) echo "/dev/input/event4: 0003 0035 000001a2" ;;
+          sensor) echo "/dev/input/event9: 0003 0028 00000012" ;;
+        esac
+        exec sleep 30 ;; # the real stream stays open too
+      *screen_off_timeout*) echo 30000 ;;
+      *isKeyguardShowing*) # MOCK_LOCKED=1: the phone shows its lock screen
+        if [[ -n ${MOCK_LOCKED:-} ]]; then echo "isKeyguardShowing=true"; else echo "isKeyguardShowing=false"; fi ;;
       *"dumpsys window windows"*)
         # MOCK_SECURE = a package whose window has FLAG_SECURE (0x2000) set
         for pkg in com.example.notes com.example.bank; do

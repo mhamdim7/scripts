@@ -7,7 +7,14 @@ if [[ " $* " == *" --list-apps "* ]]; then
   printf ' * %-30s %s\n' "Settings" com.android.settings "Phone" com.example.dialer
   printf ' - %-30s %s\n' "Notes" com.example.notes "Maps" com.example.maps \
     "Music Player" com.example.music "Music Studio" com.example.studio "Bank" com.example.bank
+  # MOCK_NEW_APP=1: an app installed after the list was first read
+  [[ -n ${MOCK_NEW_APP:-} ]] && printf ' - %-30s %s\n' "Camera" com.example.camera
   exit 0
+fi
+if [[ " $* " == *" --no-video "* ]]; then # adbmirror's invisible connection that darkens the phone
+  printf '%s\n' "$@" >"${MOCK_STATE:?}/helper.args"
+  echo $$ >"$MOCK_STATE/helper.pid"
+  exec sleep 30
 fi
 printf '%s\n' "$@" >"${MOCK_STATE:?}/scrcpy.args"
 echo "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=${SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY:-}" >"$MOCK_STATE/scrcpy.env"

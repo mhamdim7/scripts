@@ -50,7 +50,15 @@ SPIN_PID=""
 spin_start() { # message
   if [[ ! -t 1 ]]; then say "$1"; return; fi
   spin_stop
-  local msg=$1
+  local msg=$1 plain cols
+  # One line only: a message wider than the terminal would wrap, and every frame of
+  # the spinner would then print a new line. Cut it to fit (without its colors).
+  cols=${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}
+  # shellcheck disable=SC2001  # a ${var//...} pattern can't express "digits and ;" without extglob
+  plain=$(sed 's/\x1b\[[0-9;]*m//g' <<<"$msg")
+  if ((${#plain} > cols - 6)); then
+    msg="${plain:0:cols-7}…"
+  fi
   (
     local frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) i=0
     while :; do

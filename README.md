@@ -7,7 +7,7 @@ Small, friendly command-line tools for Linux, grouped by topic. Each one is a pl
 | [adb](adb/) | `adbsnap` | Phone screenshot straight to the clipboard 📸 |
 | | `adbpair` | Pair a phone for wireless debugging by scanning a QR code in the terminal 📡 |
 | | `adbconnect` | Find your paired phones on the Wi-Fi and connect 📶 |
-| | `adbmirror` | One phone app in its own resizable window; the app re-lays itself out as you resize 🪟 |
+| | `adbmirror` | A phone app, or the phone's whole desktop, in its own resizable window 🪟 |
 
 ## Install
 

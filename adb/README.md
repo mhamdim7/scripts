@@ -55,27 +55,40 @@ adbconnect --off     # disconnect all Wi-Fi devices
 ## adbmirror
 
 ```bash
-adbmirror            # the app that's open on your phone right now, in its own window
-adbmirror spotify    # an app by name (part of the name is enough)
-adbmirror --pick     # choose from your recent apps
-adbmirror maps -q    # start square: many apps switch to their roomier tablet layout
-adbmirror -l         # start wide (videos, games)
-adbmirror --screen   # the whole phone screen instead
-adbmirror --apps     # list the phone's apps
+adbmirror              # the app that's open on your phone (or pick a recent one)
+adbmirror spotify      # an app by name (part of the name is enough)
+adbmirror --desktop    # your phone's desktop (Samsung DeX style)
+adbmirror --screen     # the whole phone screen, as it is
+
+adbmirror maps -q      # start square (-l wide, -p phone-shaped); remembered per app
+adbmirror spotify -c   # clean: just the app, no status bar or taskbar
+adbmirror notes -- --no-audio --always-on-top   # anything after -- goes to scrcpy
 ```
 
-How it works: scrcpy creates a separate virtual screen on the phone and starts the app there, so only that app is mirrored. The virtual screen resizes with the window, so any size works and the app adapts as you drag. Close the window and the app goes back to the phone's own screen (`--kill` closes it instead).
+| | In the window | When you leave the app |
+|---|---|---|
+| `adbmirror NAME` | the app with Android's bars (status bar and nav, or a taskbar when the window is big) | the phone's desktop appears |
+| `adbmirror NAME -c` | only the app, like a normal laptop app (right-click = Back) | the window goes empty |
+| `adbmirror --desktop` | the phone's desktop: open several apps from its taskbar, each in its own window | — |
 
-- **Starting shape:** portrait, or landscape if the app is currently showing landscape. If you pick `-q`/`-p`/`-l` for an app, adbmirror remembers it.
-- **Text size:** the app's density follows your desktop's scale (320 dpi at 200%), so the app's text looks the same size as everything else. Change it with `--dpi`.
-- **HiDPI:** on a scaled Wayland desktop, scrcpy runs in real pixels (`SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=1`), so the app stays sharp.
-- More: `-t` always on top, `-o` phone screen off, `--fixed` no live resizing, `--no-audio`, and anything after `--` goes to scrcpy.
+**How it works:** scrcpy creates a separate virtual screen on the phone and starts the app there, so only that app is mirrored. The virtual screen resizes with the window (`--flex-display`), so any size works and the app adapts as you drag. Closing the window gives the app back to the phone's own screen.
+
+**Phone dark, mirror alive:** while an app or the desktop is mirrored, the phone's own screen goes dark but the phone stays awake. Its screen timeout is lengthened while the window is open and restored when you close it.
+- **Locked phone:** adbmirror wakes it and asks you to unlock it once. A locked phone falls asleep after the lock screen's short timeout, which would freeze the window.
+- **Using the phone meanwhile:** go ahead. Once you put it down, it goes dark again after its usual screen timeout. adbmirror watches the phone's own touchscreen and buttons; clicks in the window don't count. Locking it with the power button freezes the window until then; if that keeps happening, unlock the phone once.
+
+**Good to know:**
+- **Starting shape:** phone-shaped, wide if the app is currently showing landscape, wide for the desktop, or your pick (`-q` `-l` `-p`, remembered).
+- **Text size:** the density is 160 × your desktop's scale (320 at 200%), so 1 Android dp = 1 desktop unit, the same match Chromebooks use. On scaled Wayland desktops scrcpy runs in real pixels (`SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=1`), so the app stays sharp. Want it bigger or smaller? `ADBMIRROR_DPI=400 adbmirror --desktop` (higher = bigger). Phone-shaped windows always stay at least 380 dp wide.
+- **Tablet or desktop layouts:** Android picks layouts by the screen's width in dp (pixels ÷ dpi × 160). A big window is many dp wide, so apps use their tablet or desktop layouts, the same effect as `adb shell wm density` on the phone.
+- **Black window?** Apps that protect their screen (FLAG_SECURE: streaming, banking, DRM video) are shown black by Android in every mirror; adbmirror tells you when that's the case.
+- **Security:** a paired computer can use the phone's apps through these windows without the PIN, the same full access any adb-paired computer has. Pair only your own computers, and keep them locked.
 
 ## Files
 
 - Commands: this folder, linked into `~/.local/bin` by `./install.sh adb` from the repo root.
 - Remembered phones: `~/.config/adbtools/devices.tsv`
 - Shapes picked per app: `~/.config/adbtools/app-shapes.tsv`
-- App names per phone (refreshed daily, or with `adbmirror --refresh`): `~/.cache/adbtools/apps-*.tsv`
+- App names per phone (refreshed daily, and when a name isn't found): `~/.cache/adbtools/apps-*.tsv`
 - Last screenshot: `~/.cache/adbtools/last.png`
 - Set `QUIET=1` to silence sounds and notifications, or `NO_COLOR=1` for plain text.

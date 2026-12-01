@@ -1,63 +1,104 @@
 #!/usr/bin/env bash
-# adbmirror: one phone app in its own resizable window on your desktop. 🪟
+# adbmirror: a phone app (or the phone's desktop) in its own resizable window. 🪟
 # The app runs on a separate virtual screen on the phone, so only that app is
 # mirrored, and it re-lays itself out live as you resize the window.
 set -euo pipefail
 APP_NAME="adbmirror"
 # shellcheck source=lib/adbtools.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/adbtools.sh"
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+
+# ------------------------------------------------------------------ keep the phone dark (timer)
+# Runs in the background while a window is open. When the phone itself is used (touches,
+# power or volume buttons; clicks in the window don't count) and then left alone for its
+# normal screen timeout, it darkens the phone again. Darkening uses a second, invisible
+# scrcpy connection with -S, which also wakes the phone first if it fell asleep (power
+# button), so the window unfreezes. That connection is kept open: closing it would turn
+# the screen back on.
+physical_inputs() { # /dev/input paths of the touchscreen and the power/volume keys
+  adb -s "$SERIAL" shell "getevent -pl 2>/dev/null" 2>/dev/null | tr -d '\r' | awk '
+    /^add device/ { dev = $NF }
+    /ABS_MT_POSITION_X|KEY_POWER|KEY_VOLUMEDOWN/ { if (dev != "") { print dev; dev = "" } }'
+}
+
+screen_guard() { # main-scrcpy-pid idle-seconds
+  local main=$1 idle=$2 stamp="$ADBTOOLS_CACHE/phone-used.$1" log="$ADBTOOLS_CACHE/adbmirror.log"
+  local devs now last helper="" reader written=""
+  devs=" $(physical_inputs | paste -sd' ') "
+  [[ $devs != "  " ]] || return 0
+  printf '0\n' >"$stamp" # 0 = not used since the last darkening
+  # Note the time of every physical input on the phone (at most once a second)
+  adb -s "$SERIAL" shell getevent -q 2>/dev/null | while IFS= read -r line; do
+    [[ $devs == *" ${line%%:*} "* ]] || continue
+    printf -v now '%(%s)T' -1
+    [[ $now == "$written" ]] && continue
+    printf '%s\n' "$now" >"$stamp"
+    written=$now
+  done &
+  reader=$!
+  while kill -0 "$main" 2>/dev/null; do
+    sleep 2
+    last=$(<"$stamp")
+    ((last > 0)) || continue
+    printf -v now '%(%s)T' -1
+    ((now - last >= idle)) || continue
+    if [[ -n $helper ]]; then # its clean-up turns the screen on: let it finish first
+      kill "$helper" 2>/dev/null || true
+      sleep 1
+    fi
+    printf '0\n' >"$stamp"
+    scrcpy -s "$SERIAL" --no-video --no-audio --no-window --turn-screen-off >>"$log" 2>&1 </dev/null &
+    helper=$!
+  done
+  rm -f "$stamp"
+  # The window is closed: stop the reader, its adb connection and the darkening
+  # connection. They all share this process group (started with setsid), so stop the
+  # group, but only when we really are its leader.
+  if [[ $(ps -o pgid= -p $$ | tr -d ' ') == "$$" ]]; then
+    trap '' TERM
+    kill -TERM 0 2>/dev/null || true
+  else
+    kill "$reader" ${helper:+"$helper"} 2>/dev/null || true
+  fi
+  return 0
+}
+
+if [[ -n ${ADBMIRROR_GUARD_PID:-} ]]; then # started by adbmirror itself, in the background
+  SERIAL=${ANDROID_SERIAL:?}
+  screen_guard "$ADBMIRROR_GUARD_PID" "${ADBMIRROR_GUARD_IDLE:-30}"
+  exit 0
+fi
 
 usage() {
   cat <<EOF
-${BOLD}adbmirror${RESET}: one phone app in its own resizable window 🪟
+${BOLD}adbmirror${RESET}: a phone app in its own resizable window 🪟
 
-Usage:
-  adbmirror                The app that's open on your phone right now
-  adbmirror NAME           An app by name:  adbmirror spotify,  adbmirror "google maps"
-  adbmirror --pick         Choose from your recent apps
-  adbmirror --screen       The whole phone screen (classic mirroring)
-  adbmirror --apps [TEXT]  List the phone's apps (optionally only those matching TEXT)
+  adbmirror              The app that's open on your phone (or pick a recent one)
+  adbmirror NAME         An app by name:  adbmirror spotify,  adbmirror google maps
+  adbmirror --desktop    Your phone's desktop (Samsung DeX style)
+  adbmirror --screen     The whole phone screen, as it is
 
-Window shape (it resizes live afterwards: drag the window, the app adapts):
-  -p, --portrait           Phone-like (default, or landscape if the app is showing landscape)
-  -q, --square             Square: many apps switch to their roomier tablet layout
-  -l, --landscape          Wide: videos, games, maps
-      --size WxH           Exact starting size in pixels
-      --fixed              Keep that size; don't resize with the window
-      --dpi N              App UI density (default: matches your desktop, so text is the same size)
-  adbmirror remembers the shape you pick for each app.
+  -q  -l  -p             Start square / wide / phone-shaped (remembered per app)
+  -c                     Clean: just the app, no status bar or taskbar
+  -- OPTIONS             Anything else goes to scrcpy, e.g.  -- --no-audio --always-on-top
 
-More:
-  -t, --top                Keep the window above other windows
-  -o, --off                Turn the phone's own screen off while mirroring (saves battery)
-      --no-audio           Don't play the phone's sound on the computer
-      --kill               Close the app when you close the window (default: it goes back to the phone)
-  -d, --device SERIAL      Which phone, if several are connected
-      --refresh            Re-read the phone's app list
-  -- OPTIONS               Anything after -- goes straight to scrcpy (e.g. -- --max-fps=30)
-  -h, --help               This help
+While an app or the desktop is mirrored, the phone's own screen goes dark but the
+phone stays awake (unlock it once when asked). Use the phone any time: when you put
+it down, it goes dark again after its usual screen timeout. Drag the window to
+resize: the app adapts. In the window: right-click = Back.
 EOF
 }
 
-MODE=front QUERY="" SHAPE="" SIZE="" FIXED=0 DPI="" TOP=0 OFF=0 NOAUDIO=0 KILL=0 DEVICE="" REFRESH=0
+MODE=front QUERY="" SHAPE="" CLEAN=0
 EXTRA=()
 while (($#)); do
   case $1 in
-    --pick) MODE=pick ;;
+    --desktop) MODE=desktop ;;
     --screen) MODE=screen ;;
-    --apps) MODE=apps; [[ ${2:-} != -* && -n ${2:-} ]] && { QUERY=$2; shift; } ;;
-    -p|--portrait) SHAPE=portrait ;;
     -q|--square) SHAPE=square ;;
     -l|--landscape) SHAPE=landscape ;;
-    --size) SIZE=${2:?--size needs WIDTHxHEIGHT}; shift ;;
-    --fixed) FIXED=1 ;;
-    --dpi) DPI=${2:?--dpi needs a number}; shift ;;
-    -t|--top) TOP=1 ;;
-    -o|--off) OFF=1 ;;
-    --no-audio) NOAUDIO=1 ;;
-    --kill) KILL=1 ;;
-    -d|--device) DEVICE=${2:?--device needs a serial}; shift ;;
-    --refresh) REFRESH=1 ;;
+    -p|--portrait) SHAPE=portrait ;;
+    -c|--clean) CLEAN=1 ;;
     --) shift; EXTRA=("$@"); break ;;
     -h|--help) usage; exit 0 ;;
     -*) usage >&2; die "Unknown option: $1" ;;
@@ -65,20 +106,21 @@ while (($#)); do
   esac
   shift
 done
-[[ -z $SIZE || $SIZE =~ ^[0-9]+x[0-9]+$ ]] || die "--size looks like 1080x1080"
-[[ -z $DPI || $DPI =~ ^[0-9]+$ ]] || die "--dpi needs a whole number"
+if [[ $MODE == desktop ]] && ((CLEAN)); then
+  die "--desktop needs Android's taskbar and home screen, so it can't be clean (-c)."
+fi
 command -v scrcpy >/dev/null 2>&1 || die "adbmirror needs scrcpy (version 3 or newer)."
 
-pick_device "$DEVICE"
+pick_device ""
 device_info "$SERIAL"
 
 # ------------------------------------------------------------------ the phone's apps
 APPS="$ADBTOOLS_CACHE/apps-${DEV_SERIALNO//[^A-Za-z0-9]/_}.tsv" # package, label, system(0/1)
 SHAPES="$ADBTOOLS_CONFIG/app-shapes.tsv"                           # package, shape
 
-load_apps() { # re-read when asked, missing, or older than a day
+load_apps() { # $1=force: re-read now. Otherwise only when missing or older than a day.
   mkdir -p "$ADBTOOLS_CACHE"
-  if ((REFRESH)) || [[ ! -s $APPS || -n $(find "$APPS" -mmin +1440 2>/dev/null) ]]; then
+  if [[ ${1:-} == force || ! -s $APPS || -n $(find "$APPS" -mmin +1440 2>/dev/null) ]]; then
     spin_start "Reading the app list from $DEV_NAME…"
     scrcpy -s "$SERIAL" --list-apps 2>/dev/null | awk '
       /^ [*-] / {
@@ -98,8 +140,8 @@ label_of() { # package -> app name (or the package if unknown)
   printf '%s' "${label:-$1}"
 }
 
-# Apps matching a name, best first: package<TAB>label<TAB>how-good (1 = exact)
-# (exact package, exact name, name starts with, name contains, package contains; your apps before system ones)
+# Apps matching a name, best first: package<TAB>label<TAB>exact(1/0)
+# (exact package, exact name, name starts with, name contains, package contains; your apps first)
 find_apps() {
   awk -F'\t' -v q="${1,,}" '{
     p = tolower($1); l = tolower($2); t = 0
@@ -126,6 +168,49 @@ phone_is_landscape() { # the main screen is rotated 90° or 270°
   [[ $o == orientation=1 || $o == orientation=3 ]]
 }
 
+recent_apps() { # most recent first, only real apps
+  adb -s "$SERIAL" shell "dumpsys activity recents 2>/dev/null" 2>/dev/null | tr -d '\r' |
+    sed -nE 's/.*Recent #[0-9]+: Task\{[^ ]+ #[0-9]+ type=standard [IA]=([0-9]+:)?([A-Za-z0-9_.]+).*/\2/p' |
+    awk '!seen[$0]++' | while read -r pkg; do
+      awk -F'\t' -v p="$pkg" '$1 == p { found = 1 } END { exit !found }' "$APPS" && printf '%s\n' "$pkg"
+    done
+  return 0
+}
+
+pick_recent() { # sets PKG from a menu of recent apps
+  local -a pkgs labels
+  local n p list
+  mapfile -t pkgs < <(recent_apps | head -n 9)
+  ((${#pkgs[@]})) || die "No recent apps to choose from. Open an app on the phone, or run: adbmirror NAME"
+  if ! has_tty; then
+    list=$(for p in "${pkgs[@]}"; do label_of "$p"; printf ', '; done)
+    die "No app is open on $DEV_NAME. Recent ones: ${list%, }. Try: adbmirror \"$(label_of "${pkgs[0]}")\""
+  fi
+  for p in "${pkgs[@]}"; do labels+=("$(label_of "$p")"); done
+  n=$(choose "📱 Which app? (recent on $DEV_NAME)" "${labels[@]}") || die "Nothing picked."
+  PKG=${pkgs[n - 1]}
+}
+
+pick_by_name() { # sets PKG for QUERY; re-reads the app list once if nothing matches (new app?)
+  local -a matches labels
+  local m p l exact n
+  mapfile -t matches < <(find_apps "$QUERY" | head -n 9)
+  if ((${#matches[@]} == 0)); then
+    load_apps force
+    mapfile -t matches < <(find_apps "$QUERY" | head -n 9)
+  fi
+  ((${#matches[@]})) || die "No app on $DEV_NAME matches \"$QUERY\"."
+  IFS=$'\t' read -r PKG _ exact <<<"${matches[0]}"
+  if ((!exact && ${#matches[@]} > 1)) && has_tty; then
+    for m in "${matches[@]}"; do
+      IFS=$'\t' read -r p l _ <<<"$m"
+      labels+=("$l  ${DIM}$p${RESET}")
+    done
+    n=$(choose "🔎 Which one?" "${labels[@]}") || die "Nothing picked."
+    PKG=${matches[n - 1]%%$'\t'*}
+  fi
+}
+
 # Does the app protect its screen? (FLAG_SECURE, 0x2000: streaming, banking, DRM video.)
 # Android then shows it black in every mirror, recording and screenshot.
 app_is_secure() { # package
@@ -146,30 +231,29 @@ secure_warning() { # label package
   hint "Developing this app? Leave FLAG_SECURE out of your debug builds to mirror it."
 }
 
-recent_apps() { # most recent first, only real apps
-  adb -s "$SERIAL" shell "dumpsys activity recents 2>/dev/null" 2>/dev/null | tr -d '\r' |
-    sed -nE 's/.*Recent #[0-9]+: Task\{[^ ]+ #[0-9]+ type=standard [IA]=([0-9]+:)?([A-Za-z0-9_.]+).*/\2/p' |
-    awk '!seen[$0]++' | while read -r pkg; do
-      awk -F'\t' -v p="$pkg" '$1 == p { found = 1 } END { exit !found }' "$APPS" && printf '%s\n' "$pkg"
-    done
-  return 0
+# ------------------------------------------------------------------ the phone must be unlocked
+# A locked phone falls asleep after the lock screen's own short timeout, and then the
+# virtual screen freezes. Unlocked once, it can stay awake with its screen dark.
+phone_locked() {
+  adb -s "$SERIAL" shell "dumpsys window 2>/dev/null | grep -m2 -oE 'isKeyguardShowing=true|mDreamingLockscreen=true'" 2>/dev/null |
+    grep -q true
 }
 
-pick_recent() { # sets PKG from a menu of recent apps
-  local -a pkgs labels
-  local n
-  mapfile -t pkgs < <(recent_apps | head -n 9)
-  if ((${#pkgs[@]} == 0)); then
-    die "No recent apps to choose from. Open an app on the phone, or run: adbmirror NAME"
-  fi
-  if ! has_tty; then
-    local list
-    list=$(for p in "${pkgs[@]}"; do label_of "$p"; printf ', '; done)
-    die "No app is open on $DEV_NAME. Recent ones: ${list%, }. Try: adbmirror \"$(label_of "${pkgs[0]}")\""
-  fi
-  for p in "${pkgs[@]}"; do labels+=("$(label_of "$p")"); done
-  n=$(choose "📱 Which app? (recent on $DEV_NAME)" "${labels[@]}") || die "Nothing picked."
-  PKG=${pkgs[n - 1]}
+wait_for_unlock() {
+  phone_locked || return 0
+  adb -s "$SERIAL" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+  sound window-attention
+  local deadline=$((SECONDS + ${ADBMIRROR_UNLOCK_SECONDS:-60}))
+  say "🔓 Unlock $DEV_NAME once. It goes dark again right after."
+  spin_start "Waiting for the unlock…"
+  while phone_locked; do
+    if ((SECONDS >= deadline)); then
+      die "$DEV_NAME is still locked. Unlock it, then run adbmirror again."
+    fi
+    sleep 1
+  done
+  spin_stop
+  ok "Unlocked"
 }
 
 # ------------------------------------------------------------------ window size
@@ -187,14 +271,17 @@ desktop_geometry() { # DESK_W DESK_H in real pixels, DESK_SCALE
   return 0
 }
 
-shape_size() { # shape -> "W H": a starting size that fits the screen (multiples of 8)
-  awk -v w="$DESK_W" -v h="$DESK_H" -v shape="$1" '
+shape_size() { # shape dpi -> "W H": a starting size that fits the screen (multiples of 8),
+  # never narrower than 380 dp, so phone layouts aren't squeezed at higher densities
+  awk -v w="$DESK_W" -v h="$DESK_H" -v shape="$1" -v dpi="$2" '
     function r8(x) { return int(x / 8 + 0.5) * 8 }
     BEGIN {
-      ah = h * 0.78; aw = w * 0.8
+      ah = h * 0.78; aw = w * 0.8; minw = r8(380 * dpi / 160)
       if (shape == "portrait") { H = r8(ah); W = r8(ah * 9 / 16) }
       else if (shape == "square") { H = r8(ah * 0.86); W = H }
       else { W = r8(aw); H = r8(aw * 9 / 16); if (H > ah) { H = r8(ah); W = r8(ah * 16 / 9) } }
+      if (W < minw) W = minw
+      if (shape == "square" && H < W) H = W
       print W, H
     }'
 }
@@ -214,13 +301,17 @@ launch() { # what-for-the-message, scrcpy args...
   local what=$1 log="$ADBTOOLS_CACHE/adbmirror.log" pid i
   shift
   mkdir -p "$ADBTOOLS_CACHE"
-  # On a scaled Wayland desktop (e.g. 200%), let scrcpy work in real pixels so the
-  # app is sharp and the resizing virtual screen gets full resolution.
-  if [[ -n ${WAYLAND_DISPLAY:-} ]] && awk -v s="$DESK_SCALE" 'BEGIN { exit !(s > 1) }'; then
+  # On a scaled Wayland desktop (e.g. 200%), a resizing virtual screen should get real
+  # pixels, or it would be half resolution. Its density (160 × desktop scale) then makes
+  # 1 Android dp = 1 desktop unit, which is the 200% match. The classic whole-screen
+  # mirror has no virtual screen, so it keeps normal desktop scaling like any window.
+  if [[ " $* " == *" --flex-display "* && -n ${WAYLAND_DISPLAY:-} ]] &&
+    awk -v s="$DESK_SCALE" 'BEGIN { exit !(s > 1) }'; then
     export SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=1
   fi
   setsid scrcpy "$@" "${EXTRA[@]}" >"$log" 2>&1 </dev/null &
   pid=$!
+  MAIN_PID=$pid
   spin_start "Opening $what…"
   for ((i = 0; i < ${ADBMIRROR_CHECK_SECONDS:-3} * 5; i++)); do
     kill -0 "$pid" 2>/dev/null || break
@@ -236,40 +327,25 @@ launch() { # what-for-the-message, scrcpy args...
   disown "$pid" 2>/dev/null || true
 }
 
-case $MODE in
-  apps)
+desktop_geometry
+
+if [[ $MODE == screen ]]; then
+  launch "$DEV_NAME's screen" -s "$SERIAL" --window-title "$DEV_NAME"
+  ok "🪞 Mirroring the whole screen of $DEV_NAME"
+  notify "🪞 Mirroring $DEV_NAME" "The whole screen" phone
+  FRONT=$(front_app)
+  if [[ -n $FRONT ]]; then
     load_apps
-    title "📦 Apps on $DEV_NAME" "${QUERY:+matching \"$QUERY\"}"
-    if [[ -n $QUERY ]]; then
-      find_apps "$QUERY" | awk -F'\t' '{ printf "  %-32s %s\n", $2, $1 }' || true
-    else
-      sort -t$'\t' -k3,3n -k2,2 "$APPS" | awk -F'\t' '{ printf "  %s %-32s %s\n", ($3 ? "⚙️ " : "📱"), $2, $1 }'
-    fi
-    exit 0
-    ;;
+    secure_warning "$(label_of "$FRONT")" "$FRONT"
+  fi
+  exit 0
+fi
 
-  screen)
-    args=(-s "$SERIAL" --window-title "$DEV_NAME")
-    ((TOP)) && args+=(--always-on-top)
-    ((OFF)) && args+=(--turn-screen-off)
-    ((NOAUDIO)) && args+=(--no-audio)
-    desktop_geometry
-    launch "$DEV_NAME's screen" "${args[@]}"
-    ok "🪞 Mirroring the whole screen of $DEV_NAME"
-    notify "🪞 Mirroring $DEV_NAME" "The whole screen" phone
-    FRONT=$(front_app)
-    if [[ -n $FRONT ]]; then
-      load_apps
-      secure_warning "$(label_of "$FRONT")" "$FRONT"
-    fi
-    exit 0
-    ;;
-esac
-
-load_apps
 PKG="" FROM_FRONT=0
 case $MODE in
+  desktop) PKG="@desktop" ;; # no app: the phone's own desktop (its shape is remembered under this name)
   front)
+    load_apps
     PKG=$(front_app)
     if [[ -n $PKG ]]; then
       FROM_FRONT=1
@@ -278,62 +354,73 @@ case $MODE in
       pick_recent
     fi
     ;;
-  pick) pick_recent ;;
   name)
-    mapfile -t matches < <(find_apps "$QUERY" | head -n 9)
-    ((${#matches[@]})) || die "No app on $DEV_NAME matches \"$QUERY\". See: adbmirror --apps"
-    IFS=$'\t' read -r PKG _ exact <<<"${matches[0]}"
-    # No exact match and several candidates? Ask (when we can).
-    if ((!exact && ${#matches[@]} > 1)) && has_tty; then
-      labels=()
-      for m in "${matches[@]}"; do
-        IFS=$'\t' read -r p l _ <<<"$m"
-        labels+=("$l  ${DIM}$p${RESET}")
-      done
-      n=$(choose "🔎 Which one?" "${labels[@]}") || die "Nothing picked."
-      PKG=${matches[n - 1]%%$'\t'*}
-    fi
+    load_apps
+    pick_by_name
     ;;
 esac
-LABEL=$(label_of "$PKG")
+if [[ $MODE == desktop ]]; then LABEL="Desktop"; else LABEL=$(label_of "$PKG"); fi
 
-# Shape: what you asked for → what you picked last time for this app → the app's current shape
+# Shape: what you asked for → what you picked last time → the app's current shape (desktop: wide)
 if [[ -n $SHAPE ]]; then
   remember_shape "$PKG" "$SHAPE"
-elif [[ -z $SIZE ]]; then
+else
   SHAPE=$(awk -F'\t' -v p="$PKG" '$1 == p { s = $2 } END { print s }' "$SHAPES" 2>/dev/null || true)
   if [[ -z $SHAPE ]]; then
     SHAPE=portrait
+    [[ $MODE == desktop ]] && SHAPE=landscape
     ((FROM_FRONT)) && phone_is_landscape && SHAPE=landscape
   fi
 fi
+# Density: 160 × your desktop scale makes 1 Android dp = 1 desktop unit (320 at 200%),
+# the same match Chromebooks use. ADBMIRROR_DPI=400 (etc.) for bigger or smaller.
+DPI=$(awk -v s="$DESK_SCALE" 'BEGIN { printf "%d", 160 * s + 0.5 }')
+[[ ${ADBMIRROR_DPI:-} =~ ^[0-9]+$ ]] && DPI=$ADBMIRROR_DPI
+read -r W H < <(shape_size "$SHAPE" "$DPI")
 
-desktop_geometry
-if [[ -n $SIZE ]]; then
-  W=${SIZE%x*} H=${SIZE#*x} SHAPE="custom"
+wait_for_unlock
+
+# The phone's own screen timeout (before scrcpy lengthens it) is the timer's delay.
+# 10-60 s; another adbmirror window may already have lengthened it, then use 30 s.
+IDLE=$(adb -s "$SERIAL" shell settings get system screen_off_timeout 2>/dev/null | tr -d '\r' || true)
+[[ $IDLE =~ ^[0-9]+$ ]] && ((IDLE <= 600000)) || IDLE=30000
+IDLE=$((IDLE / 1000 < 10 ? 10 : (IDLE / 1000 > 60 ? 60 : IDLE / 1000)))
+IDLE=${ADBMIRROR_IDLE_SECONDS:-$IDLE}
+
+# The virtual screen resizes with the window (--flex-display). The phone's own screen
+# goes dark while the phone stays awake: longer screen timeout while mirroring
+# (scrcpy restores it on exit), and stay awake while charging.
+args=(-s "$SERIAL" --new-display="${W}x${H}/${DPI}" --flex-display --no-vd-destroy-content
+  --display-ime-policy=local --turn-screen-off --screen-off-timeout=3600 --stay-awake)
+if [[ $MODE == desktop ]]; then
+  args+=(--window-title "$DEV_NAME · Desktop")
 else
-  read -r W H < <(shape_size "$SHAPE")
+  args+=(--start-app="$PKG" --window-title "$LABEL · $DEV_NAME")
 fi
-# Density that makes the app's text the same size as your desktop's (160 = 100%)
-DPI=${DPI:-$(awk -v s="$DESK_SCALE" 'BEGIN { printf "%d", 160 * s + 0.5 }')}
-
-args=(-s "$SERIAL" --new-display="${W}x${H}/${DPI}" --start-app="$PKG" --window-title "$LABEL · $DEV_NAME"
-  --display-ime-policy=local)
-((FIXED)) || args+=(--flex-display)
-((KILL)) || args+=(--no-vd-destroy-content)
-((TOP)) && args+=(--always-on-top)
-((OFF)) && args+=(--turn-screen-off)
-((NOAUDIO)) && args+=(--no-audio)
+((CLEAN)) && args+=(--no-vd-system-decorations)
 
 launch "$LABEL" "${args[@]}"
+# The timer that darkens the phone again after you've used it (see screen_guard)
+ADBMIRROR_GUARD_PID=$MAIN_PID ADBMIRROR_GUARD_IDLE=$IDLE ANDROID_SERIAL=$SERIAL \
+  setsid "$SELF" </dev/null >/dev/null 2>&1 &
+disown 2>/dev/null || true
 shape_icon="📱"
 case $SHAPE in square) shape_icon="⬛" ;; landscape) shape_icon="🖥️ " ;; esac
-ok "🪟 ${BOLD}$LABEL${RESET} from $DEV_NAME ${DIM}· $shape_icon ${W}×${H} ${SHAPE} · ${DPI} dpi${RESET}"
-if ((FIXED)); then
-  hint "Fixed size. Close the window to $( ((KILL)) && echo "close the app" || echo "give the app back to the phone")."
+size_note="${DIM}· $shape_icon ${W}×${H} ${SHAPE} · ${DPI} dpi${RESET}"
+
+if [[ $MODE == desktop ]]; then
+  ok "🖥️  ${BOLD}Desktop${RESET} of $DEV_NAME $size_note"
+  hint "Open apps from its taskbar or app drawer; each gets its own window."
 else
-  hint "Drag the window to resize: the app re-lays itself out. Close it to $( ((KILL)) && echo "close the app" || echo "give the app back to the phone")."
+  ok "🪟 ${BOLD}$LABEL${RESET} from $DEV_NAME $size_note"
+  ((CLEAN)) && hint "Just the app, no bars. Right-click = Back, Alt+H = Home."
 fi
-secure_warning "$LABEL" "$PKG"
+hint "📴 The phone's screen is dark but it stays awake. Use the phone any time: ${IDLE} s after"
+hint "   you put it down it goes dark again by itself. Close the window to give it all back."
+[[ $MODE == desktop ]] || secure_warning "$LABEL" "$PKG"
 sound complete
-notify "🪟 $LABEL" "From $DEV_NAME · drag the window to resize" phone
+if [[ $MODE == desktop ]]; then
+  notify "🖥️ $DEV_NAME desktop" "Open apps from its taskbar · drag the window to resize" phone
+else
+  notify "🪟 $LABEL" "From $DEV_NAME · drag the window to resize" phone
+fi
