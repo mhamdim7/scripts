@@ -22,7 +22,9 @@ else
   exit 1
 fi
 export ADB # scrcpy reads $ADB too
-adb() { "$ADB" "$@"; }
+# adb reads standard input: inside a `while read` loop it would swallow the loop's
+# remaining lines (e.g. the second connected device). The tools never pipe into adb.
+adb() { "$ADB" "$@" </dev/null; }
 
 # ------------------------------------------------------------------ devices
 # Connected devices, one per line: serial<TAB>model
