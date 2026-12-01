@@ -126,6 +126,26 @@ phone_is_landscape() { # the main screen is rotated 90° or 270°
   [[ $o == orientation=1 || $o == orientation=3 ]]
 }
 
+# Does the app protect its screen? (FLAG_SECURE, 0x2000: streaming, banking, DRM video.)
+# Android then shows it black in every mirror, recording and screenshot.
+app_is_secure() { # package
+  local fl
+  while read -r fl; do
+    (((16#$fl & 0x2000) != 0)) && return 0
+  done < <(adb -s "$SERIAL" shell "dumpsys window windows 2>/dev/null" 2>/dev/null | tr -d '\r' | awk -v p="$1/" '
+    /Window #[0-9]+ Window\{/ { mine = index($0, p) > 0 }
+    mine && match($0, /(^|[ \t])fl=[0-9a-fA-F]+/) { f = substr($0, RSTART, RLENGTH); sub(/.*fl=/, "", f); print f }')
+  return 1
+}
+
+secure_warning() { # label package
+  app_is_secure "$2" || return 0
+  warn "${BOLD}$1 protects its screen${RESET} (a \"secure\" window), so Android shows it black in"
+  warn "every mirror, recording and screenshot. That's the app's choice, common for streaming,"
+  warn "banking and DRM video, and nothing a mirroring tool can change."
+  hint "Developing this app? Leave FLAG_SECURE out of your debug builds to mirror it."
+}
+
 recent_apps() { # most recent first, only real apps
   adb -s "$SERIAL" shell "dumpsys activity recents 2>/dev/null" 2>/dev/null | tr -d '\r' |
     sed -nE 's/.*Recent #[0-9]+: Task\{[^ ]+ #[0-9]+ type=standard [IA]=([0-9]+:)?([A-Za-z0-9_.]+).*/\2/p' |
@@ -237,6 +257,11 @@ case $MODE in
     launch "$DEV_NAME's screen" "${args[@]}"
     ok "🪞 Mirroring the whole screen of $DEV_NAME"
     notify "🪞 Mirroring $DEV_NAME" "The whole screen" phone
+    FRONT=$(front_app)
+    if [[ -n $FRONT ]]; then
+      load_apps
+      secure_warning "$(label_of "$FRONT")" "$FRONT"
+    fi
     exit 0
     ;;
 esac
@@ -309,5 +334,6 @@ if ((FIXED)); then
 else
   hint "Drag the window to resize: the app re-lays itself out. Close it to $( ((KILL)) && echo "close the app" || echo "give the app back to the phone")."
 fi
+secure_warning "$LABEL" "$PKG"
 sound complete
 notify "🪟 $LABEL" "From $DEV_NAME · drag the window to resize" phone

@@ -6,7 +6,7 @@ if [[ " $* " == *" --list-apps "* ]]; then
   echo "[server] INFO: List of apps:"
   printf ' * %-30s %s\n' "Settings" com.android.settings "Phone" com.example.dialer
   printf ' - %-30s %s\n' "Notes" com.example.notes "Maps" com.example.maps \
-    "Music Player" com.example.music "Music Studio" com.example.studio
+    "Music Player" com.example.music "Music Studio" com.example.studio "Bank" com.example.bank
   exit 0
 fi
 printf '%s\n' "$@" >"${MOCK_STATE:?}/scrcpy.args"

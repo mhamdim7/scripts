@@ -77,6 +77,13 @@ case ${1:-} in
         printf '  ResumedActivity: ActivityRecord{1a2b3c u0 %s/.MainActivity t42}\n' "${MOCK_FRONT:-com.example.notes}" ;;
       *"resolve-activity"*)
         printf 'priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\ncom.example.launcher/.Home\n' ;;
+      *"dumpsys window windows"*)
+        # MOCK_SECURE = a package whose window has FLAG_SECURE (0x2000) set
+        for pkg in com.example.notes com.example.bank; do
+          fl=81810180
+          [[ $pkg == "${MOCK_SECURE:-}" ]] && fl=81812180
+          printf '  Window #3 Window{abc123 u0 %s/%s.MainActivity}:\n    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION\n      fl=%s\n      pfl=10000840\n' "$pkg" "$pkg" "$fl"
+        done ;;
       *"dumpsys input"*)
         printf 'Viewport INTERNAL: displayId=0, uniqueId=local:1, port=1, orientation=%s, density\n' "${MOCK_ROTATION:-0}" ;;
       *"dumpsys activity recents"*)

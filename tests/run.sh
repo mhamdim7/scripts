@@ -177,6 +177,12 @@ MOCK_SCRCPY_FAIL=1 run "$A/adbmirror" notes
 expect "scrcpy start error is shown" 1 "scrcpy stopped right away" "Could not start app"
 run "$A/adbmirror" --apps mus
 expect "--apps lists matching apps" 0 "Music Player" "com.example.studio"
+MOCK_SECURE=com.example.bank run "$A/adbmirror" bank
+expect "an app that blocks capture (FLAG_SECURE) gets an explanation" 0 "Bank protects its screen" "black"
+MOCK_SECURE=com.example.bank run "$A/adbmirror" notes
+refute "…normal apps don't" grep -q "protects its screen" <<<"$OUT"
+MOCK_SECURE=com.example.notes run "$A/adbmirror" --screen
+expect "…also when mirroring the whole screen" 0 "Notes protects its screen"
 unset MOCK_USB
 
 # ---------------------------------------------------------------- install / uninstall
