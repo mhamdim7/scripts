@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Pretend iw: a Wi-Fi card with a Wi-Fi Direct group interface.
+printf 'phy#0\n\tInterface p2p-wlan0-0\n\t\ttype P2P-client\n\tInterface wlan0\n\t\ttype managed\n'

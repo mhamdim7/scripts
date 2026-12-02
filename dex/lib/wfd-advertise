@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# wfd-advertise: the part of dexdisplay that needs root. Run it with sudo.
+#
+# It talks to the wpa_supplicant that NetworkManager already runs (over D-Bus, which
+# only root may use) and only changes runtime settings, all undone when it stops:
+#   - advertises this laptop as a Wi-Fi Display (Miracast) display, so phones list it
+#   - offers push-button pairing, like a TV does
+#   - answers a phone that re-invites into a group it saved earlier with "unknown
+#     group", so the phone starts a fresh connection instead of waiting forever
+# It does not connect anything itself: NetworkManager removes Wi-Fi Direct groups it
+# didn't create, so dexdisplay asks NetworkManager to connect when a phone asks.
+# Normal Wi-Fi stays connected the whole time.
+#
+#   wfd-advertise --owner PID [--name NAME]
+# Stops by itself when process PID (dexdisplay) is gone, or on Ctrl+C / TERM.
+# Status lines on stdout (details on stderr):
+#   READY name | REQUEST mac name… | CONNECTED iface role our-ip source-ip | DISCONNECTED | ERROR text
+set -uo pipefail
+WS=fi.w1.wpa_supplicant1 ROOT=/fi/w1/wpa_supplicant1 PROPS=org.freedesktop.DBus.Properties
+P2P=$WS.Interface.P2PDevice WPS=$WS.Interface.WPS
+# Wi-Fi Display device information: a primary display, free for a session, RTSP port 7236, 300 Mbit/s
+IES="[byte 0x00, 0x00, 0x06, 0x00, 0x11, 0x1c, 0x44, 0x01, 0x2c]"
+# Wi-Fi device type: Display (7) / Monitor (1)
+DEVTYPE="[byte 0x00, 0x07, 0x00, 0x50, 0xf2, 0x04, 0x00, 0x01]"
+
+NAME="" OWNER=""
+while (($#)); do
+  case $1 in
+    --name) NAME=${2:-}; shift ;;
+    --owner) OWNER=${2:-}; shift ;;
+    *) printf 'ERROR unknown option %s\n' "$1"; exit 2 ;;
+  esac
+  shift
+done
+NAME=${NAME:-$(hostname -s)}
+NAME=${NAME//\'/}  # it goes inside a quoted D-Bus value
+
+log() { printf '[%(%T)T] %s\n' -1 "$*" >&2; }
+emit() { printf '%s\n' "$*"; log "→ $*"; }
+gcall() { gdbus call --system --dest $WS "$@"; }
+pget() { gcall --object-path "$1" --method $PROPS.Get "$2" "$3"; }
+pset() { gcall --object-path "$1" --method $PROPS.Set "$2" "$3" "$4" >/dev/null; }
+hexip() { # "[byte 0xc0, 0xa8, 0x31, 0x01]" → 192.168.49.1
+  local b=() x
+  for x in $(grep -o '0x[0-9a-f]*' <<<"$1"); do b+=($((x))); done
+  ((${#b[@]} == 4)) && printf '%d.%d.%d.%d\n' "${b[@]}"
+}
+mac_of() { # a12b3c4d5e6f → a1:2b:3c:4d:5e:6f
+  sed 's/../&:/g; s/:$//' <<<"$1"
+}
+
+# wpa_supplicant doesn't put its P2P device on D-Bus; P2P calls on the main Wi-Fi
+# interface are forwarded to it.
+find_obj() {
+  local o n
+  for o in $(pget $ROOT $WS Interfaces 2>/dev/null | grep -o "/fi/w1/wpa_supplicant1/Interfaces/[0-9]*"); do
+    n=$(pget "$o" $WS.Interface Ifname 2>/dev/null)
+    [[ -z $n || $n == *"'p2p-"* ]] && continue
+    printf '%s\n' "$o"
+    return
+  done
+}
+
+OBJ="" GROUP_IF="" LISTEN_AT=-1000 LAST_REQUEST=-100 MON=""
+setup() { # (re)apply our settings to the current Wi-Fi interface
+  OBJ=$(find_obj)
+  [[ -n $OBJ ]] || { log "no Wi-Fi interface in wpa_supplicant yet"; return 1; }
+  pset $ROOT $WS WFDIEs "<$IES>"
+  pset "$OBJ" $P2P P2PDeviceConfig \
+    "<{'DeviceName': <'$NAME'>, 'PrimaryDeviceType': <$DEVTYPE>, 'PersistentReconnect': <true>}>"
+  # Without push button in the offer, phones fall back to typing a PIN
+  pset "$OBJ" $WPS ConfigMethods "<'display push_button keypad p2ps'>"
+  # Phones re-invite into groups they saved earlier. With PersistentReconnect and no
+  # saved groups here, they get "unknown group" and start a fresh connection.
+  gcall --object-path "$OBJ" --method $P2P.RemoveAllPersistentGroups >/dev/null 2>&1
+  log "set up on $OBJ"
+  listen
+}
+listen() { # stay visible to phones; NetworkManager clears the display info after its connections
+  pset $ROOT $WS WFDIEs "<$IES>"
+  gcall --object-path "$OBJ" --method $P2P.Listen 150 >/dev/null 2>&1 || log "Listen failed"
+  LISTEN_AT=$SECONDS
+}
+cleanup() {
+  log "cleaning up"
+  pset $ROOT $WS WFDIEs "<@ay []>" 2>/dev/null
+  if [[ -n $OBJ ]]; then
+    gcall --object-path "$OBJ" --method $P2P.StopFind >/dev/null 2>&1
+    gcall --object-path "$OBJ" --method $P2P.RemoveAllPersistentGroups >/dev/null 2>&1
+    # back to wpa_supplicant's defaults (what a fresh Wi-Fi interface starts with)
+    pset "$OBJ" $P2P P2PDeviceConfig "<{'DeviceName': <''>, 'PersistentReconnect': <false>}>" 2>/dev/null
+    pset "$OBJ" $WPS ConfigMethods "<''>" 2>/dev/null
+  fi
+  # Never call P2PDevice.Disconnect on $OBJ: on the main interface it drops the normal Wi-Fi.
+  [[ -n $MON ]] && kill "$MON" 2>/dev/null
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM HUP
+
+if ! pget $ROOT $WS Interfaces >/dev/null 2>&1; then
+  emit "ERROR wpa_supplicant didn't answer (is Wi-Fi on, and is this running as root?)"
+  exit 1
+fi
+
+FIFO=$(mktemp -u)
+mkfifo -m 600 "$FIFO"
+gdbus monitor --system --dest $WS >"$FIFO" 2>/dev/null &
+MON=$!
+exec 4<"$FIFO"
+rm -f "$FIFO"
+setup || true
+emit "READY $NAME"
+
+while :; do
+  if [[ -n $OWNER ]] && ! kill -0 "$OWNER" 2>/dev/null; then
+    log "dexdisplay is gone"
+    exit 0
+  fi
+  if [[ -n $OBJ && -z $GROUP_IF ]] && ((SECONDS - LISTEN_AT > 120 && SECONDS - LAST_REQUEST > 60)); then
+    listen
+  fi
+  if ! IFS= read -r -t 5 line <&4; then
+    kill -0 "$MON" 2>/dev/null || { emit "ERROR lost the connection to wpa_supplicant"; exit 1; }
+    continue
+  fi
+  case $line in
+    *"$WS.InterfaceAdded"*|*"$WS.InterfaceRemoved"*)
+      # Wi-Fi was turned off and on, or NetworkManager re-added the interface
+      if [[ $(find_obj) != "$OBJ" ]]; then
+        log "Wi-Fi interface changed"
+        GROUP_IF=""
+        setup || true
+      fi
+      ;;
+    *P2PDevice.GONegotiationRequest*|*P2PDevice.ProvisionDiscoveryPBCRequest*|*P2PDevice.InvitationReceived*)
+      # A phone wants to connect: report it, NetworkManager makes the connection
+      log "$line"
+      [[ -n $GROUP_IF ]] && continue
+      peer=$(grep -o "/Peers/[0-9a-f]\{12\}" <<<"$line" | head -1)
+      hex=${peer#/Peers/}
+      if [[ -z $hex ]]; then # an invitation names the phone by its address bytes
+        hex=$(grep -o "'sa': <\[[^]]*\]" <<<"$line" | grep -o '0x[0-9a-f]*' | sed 's/0x//' |
+          awk '{printf "%02s", $1}' | tr ' ' 0)
+      fi
+      [[ ${#hex} == 12 ]] || continue
+      ((SECONDS - LAST_REQUEST < 8)) && continue
+      LAST_REQUEST=$SECONDS
+      # gdbus quotes the name with ' or, when it contains a ', with "
+      who=$(pget "$OBJ/Peers/$hex" $WS.Peer DeviceName 2>/dev/null | sed -n "s/^(<['\"]\(.*\)['\"]>,)$/\1/p")
+      emit "REQUEST $(mac_of "$hex") ${who:-phone}"
+      ;;
+    *P2PDevice.GroupStarted*)
+      log "$line"
+      GROUP_IF=$(iw dev | awk '/^[[:space:]]*Interface /{i=$2} /type P2P-(client|GO)/{print i; exit}')
+      role=$(grep -o "'role': <'[A-Za-z]*'" <<<"$line" | grep -o "'[A-Za-z]*'$" | tr -d "'")
+      ours=$(hexip "$(grep -o "'IpAddr': <\[[^]]*\]" <<<"$line")")
+      src=$(hexip "$(grep -o "'IpAddrGo': <\[[^]]*\]" <<<"$line")")
+      emit "CONNECTED ${GROUP_IF:-?} ${role:-?} ${ours:-?} ${src:-?}"
+      ;;
+    *P2PDevice.GroupFinished*)
+      log "$line"
+      GROUP_IF=""
+      emit "DISCONNECTED"
+      gcall --object-path "$OBJ" --method $P2P.RemoveAllPersistentGroups >/dev/null 2>&1
+      sleep 2 # NetworkManager clears the display info when its connection ends
+      listen
+      ;;
+    *P2PDevice.DeviceFound*|*P2PDevice.DeviceLost*|*PropertiesChanged*|*P2PDevice.FindStopped*) ;;
+    *P2PDevice.*|*Interface.WPS.Event*) log "$line" ;;
+  esac
+done

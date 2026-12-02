@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Pretend wfd-advertise (the root helper of dexdisplay). Plays one connection:
+# a phone asks, NetworkManager connects (seen in the nmcli mock's log), the link is up.
+# MOCK_HELPER_END=error: report an error after the window opened, then stop.
+owner="" name=""
+while (($#)); do case $1 in --owner) owner=$2; shift ;; --name) name=$2; shift ;; esac; shift; done
+echo "READY $name"
+echo "REQUEST 02:00:00:00:00:01 Test Phone"
+for _ in $(seq 50); do grep -q "connection up dexdisplay" "$MOCK_STATE/nmcli.log" 2>/dev/null && break; sleep 0.1; done
+echo "CONNECTED p2p-wlan0-0 client 192.0.2.200 192.0.2.1"
+if [[ ${MOCK_HELPER_END:-} == error ]]; then
+  for _ in $(seq 50); do [[ -s $MOCK_STATE/player.args ]] && break; sleep 0.1; done
+  sleep 1
+  echo "ERROR test error"
+  exit 1
+fi
+while kill -0 "$owner" 2>/dev/null; do sleep 0.2; done

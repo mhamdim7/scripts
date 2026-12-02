@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Pretend sudo: -v (and any other option) succeeds, then the command just runs as is.
+while [[ ${1:-} == -* ]]; do shift; done
+(($#)) || exit 0
+exec "$@"

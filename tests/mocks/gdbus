@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Pretend gdbus talking to wpa_supplicant. Calls are recorded in $MOCK_STATE/gdbus.log.
+# "monitor" plays the lines of $MOCK_SIGNALS (one every 0.3 s), then waits.
+log="${MOCK_STATE:-/tmp}/gdbus.log"
+mkdir -p "${MOCK_STATE:-/tmp}"
+if [[ ${1:-} == monitor ]]; then
+  [[ -f ${MOCK_SIGNALS:-} ]] && while IFS= read -r line; do sleep 0.3; printf '%s\n' "$line"; done <"$MOCK_SIGNALS"
+  exec sleep 600
+fi
+echo "$*" >>"$log"
+[[ -n ${MOCK_GDBUS_DOWN:-} ]] && { echo "Error: The name fi.w1.wpa_supplicant1 was not provided" >&2; exit 1; }
+case "$*" in
+  *"Properties.Get fi.w1.wpa_supplicant1 Interfaces"*) echo "(<[objectpath '/fi/w1/wpa_supplicant1/Interfaces/4']>,)" ;;
+  *"Properties.Get fi.w1.wpa_supplicant1.Interface Ifname"*) echo "(<'wlan0'>,)" ;;
+  *"Properties.Get fi.w1.wpa_supplicant1.Peer DeviceName"*) echo "(<\"Test's Phone\">,)" ;;
+  *) echo "()" ;;
+esac

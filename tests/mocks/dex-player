@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Pretend wfd-player.py (the DeX window). --check fails with MOCK_PLAYER_MISSING set.
+# Otherwise it records its arguments, "plays", and closes: MOCK_PLAYER_END says why
+# (default: the window was closed).
+if [[ ${1:-} == --check ]]; then
+  [[ -z ${MOCK_PLAYER_MISSING:-} ]] && exit 0
+  echo "$MOCK_PLAYER_MISSING"
+  exit 1
+fi
+printf '%s\n' "$@" >"$MOCK_STATE/player.args"
+echo "INPUT on"
+echo "PLAYING"
+sleep 0.3
+echo "CLOSED ${MOCK_PLAYER_END:-window closed}"

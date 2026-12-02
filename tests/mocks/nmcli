@@ -1,3 +1,16 @@
 #!/usr/bin/env bash
-# Pretend nmcli: always on a Wi-Fi called TestNet.
-echo "yes:TestNet"
+# Pretend nmcli: on a Wi-Fi called TestNet, with a Wi-Fi Direct device whose state is
+# $MOCK_P2P_STATE (default disconnected; "none" = no such device). Connection
+# commands are recorded in $MOCK_STATE/nmcli.log and succeed.
+[[ ${1:-} == --wait ]] && shift 2
+case "$*" in
+  "-t -f TYPE,STATE device")
+    echo "wifi:connected"
+    [[ ${MOCK_P2P_STATE:-} == none ]] || echo "wifi-p2p:${MOCK_P2P_STATE:-disconnected}"
+    ;;
+  connection\ *)
+    mkdir -p "${MOCK_STATE:-/tmp}"
+    echo "$*" >>"${MOCK_STATE:-/tmp}/nmcli.log"
+    ;;
+  *) echo "yes:TestNet" ;;
+esac

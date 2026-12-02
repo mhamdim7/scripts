@@ -232,6 +232,73 @@ MOCK_TOUCH=sensor MOCK_SCRCPY_RUN=5 run "$A/adbmirror" notes
 refute "a sensor event alone doesn't count as using the phone" wait_for '[[ -s $HELPER ]]' 5
 unset MOCK_USB ADBMIRROR_IDLE_SECONDS
 
+# ---------------------------------------------------------------- dexdisplay
+printf '\ndexdisplay\n'
+D="$ROOT/dex"
+export MOCK_STATE="$TMP/dex" DEXDISPLAY_HELPER="$MOCKS/dex-helper" DEXDISPLAY_PLAYER="$MOCKS/dex-player"
+mkdir -p "$MOCK_STATE"
+NMLOG="$MOCK_STATE/nmcli.log"
+
+run "$D/dexdisplay" --help
+expect "--help explains it" 0 "your laptop as a Wireless DeX display" "Quick settings"
+run "$D/dexdisplay" --check
+expect "--check: everything there" 0 "Everything dexdisplay needs is here"
+MOCK_P2P_STATE=none run "$D/dexdisplay" --check
+expect "no Wi-Fi Direct → clear error" 1 "can't do Wi-Fi Direct"
+MOCK_P2P_STATE=unavailable run "$D/dexdisplay" --check
+expect "stuck Wi-Fi Direct device → turn Wi-Fi off and on" 1 "is unavailable" "Turn Wi-Fi off and on"
+MOCK_PLAYER_MISSING="GStreamer element gtk4paintablesink" run "$D/dexdisplay" --check
+expect "missing window parts are listed, with the Fedora packages" 1 "gtk4paintablesink" "sudo dnf install"
+run "$D/dexdisplay" --size 2
+expect "unknown option → clear error" 1 "Unknown option: --size"
+
+run timeout 30 "$D/dexdisplay" -n "Test Laptop"
+expect "a phone connects, DeX shows, the window is closed → done" 0 \
+  "Ready" "Test Laptop" "Connecting to Test Phone" "Test Phone is showing DeX" "Window closed"
+check "…NetworkManager connects to that phone as a Wi-Fi Display" grep -qF \
+  "connection add type wifi-p2p con-name dexdisplay save no autoconnect no wifi-p2p.peer 02:00:00:00:00:01 wifi-p2p.wfd-ies 00:00:06:00:11:1c:44:01:2c" "$NMLOG"
+check "…and brings the link up" grep -qx "connection up dexdisplay" "$NMLOG"
+check "…the window gets the phone's address" grep -qx "192.0.2.1" "$MOCK_STATE/player.args"
+check "…and is titled with the phone's name" grep -qx "Test Phone · DeX" "$MOCK_STATE/player.args"
+check "…the link is dropped at the end" test "$(tail -1 "$NMLOG")" = "connection delete dexdisplay"
+rm -f "$NMLOG" "$MOCK_STATE/player.args"
+MOCK_PLAYER_END="the phone ended the session" MOCK_HELPER_END=error run timeout 30 "$D/dexdisplay"
+expect "the phone ends DeX → it keeps waiting; a helper error is shown and ends it" 1 \
+  "DeX ended (the phone ended the session)" "test error" "helper stopped"
+
+printf '\nwfd-advertise (the root part, against a pretend wpa_supplicant)\n'
+export MOCK_STATE="$TMP/wfd" MOCK_SIGNALS="$TMP/signals"
+mkdir -p "$MOCK_STATE"
+GDLOG="$MOCK_STATE/gdbus.log"
+SIG="/fi/w1/wpa_supplicant1/Interfaces/4: fi.w1.wpa_supplicant1.Interface.P2PDevice"
+{
+  echo "$SIG.GONegotiationRequest (objectpath '/fi/w1/wpa_supplicant1/Interfaces/4/Peers/020000000042', uint16 4, byte 0x0d)"
+  echo "$SIG.GroupStarted ({'interface_object': <objectpath '/fi/w1/wpa_supplicant1/Interfaces/5'>, 'role': <'client'>, 'persistent': <true>, 'IpAddr': <[byte 0xc0, 0xa8, 0x31, 0xc8]>, 'IpAddrMask': <[byte 0xff, 0xff, 0xff, 0x00]>, 'IpAddrGo': <[byte 0xc0, 0xa8, 0x31, 0x01]>},)"
+  echo "$SIG.GroupFinished ({'interface_object': <objectpath '/fi/w1/wpa_supplicant1/Interfaces/5'>, 'role': <'client'>},)"
+} >"$MOCK_SIGNALS"
+sleep 4 &
+run timeout 30 "$D/lib/wfd-advertise" --owner $! --name "Test Laptop"
+expect "advertises, reports the phone, the link and its end" 0 "READY Test Laptop" \
+  "REQUEST 02:00:00:00:00:42 Test's Phone" "CONNECTED p2p-wlan0-0 client 192.168.49.200 192.168.49.1" "DISCONNECTED"
+check "…shows up as a Wi-Fi Display (display info set)" grep -qF \
+  "WFDIEs <[byte 0x00, 0x00, 0x06, 0x00, 0x11, 0x1c, 0x44, 0x01, 0x2c]>" "$GDLOG"
+check "…under the chosen name, as a monitor" grep -qF "'DeviceName': <'Test Laptop'>, 'PrimaryDeviceType'" "$GDLOG"
+check "…offers push-button pairing like a TV" grep -qF "ConfigMethods <'display push_button keypad p2ps'>" "$GDLOG"
+check "…makes phones forget old groups (fresh connections)" grep -qF "RemoveAllPersistentGroups" "$GDLOG"
+check "…stops by itself when dexdisplay is gone, and undoes everything" grep -qF "WFDIEs <@ay []>" "$GDLOG"
+refute "…never disconnects the normal Wi-Fi" grep -qF "P2PDevice.Disconnect" "$GDLOG"
+echo "$SIG.InvitationReceived ({'sa': <[byte 0x02, 0x00, 0x00, 0x00, 0x00, 0x42]>, 'op_freq': <5745>},)" >"$MOCK_SIGNALS"
+sleep 2 &
+run timeout 30 "$D/lib/wfd-advertise" --owner $! --name "Test Laptop"
+expect "a phone re-inviting into an old group is reported too" 0 "REQUEST 02:00:00:00:00:42 Test's Phone"
+MOCK_GDBUS_DOWN=1 run timeout 30 "$D/lib/wfd-advertise" --owner $$
+expect "no wpa_supplicant (or not root) → clear error" 1 "ERROR wpa_supplicant didn't answer"
+unset MOCK_SIGNALS DEXDISPLAY_HELPER DEXDISPLAY_PLAYER
+
+printf '\nwfd-player.py (the DeX window: handshake and input, no phone needed)\n'
+run python3 -I "$ROOT/tests/dex_player_test.py"
+expect "RTSP handshake with a pretend phone, and input packets" 0 "OK"
+
 # ---------------------------------------------------------------- install / uninstall
 printf '\ninstall.sh / uninstall.sh\n'
 export BIN_DIR="$TMP/bin"

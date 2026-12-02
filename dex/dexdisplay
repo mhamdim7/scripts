@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# dexdisplay: your laptop as a Wireless DeX display. 📺
+# A Samsung phone (or any Miracast phone) sees this laptop as a display. DeX opens in
+# a window here, and clicks, drags, scrolling and keys go back to the phone.
+set -euo pipefail
+APP_NAME="dexdisplay"
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source=../lib/ui.sh
+source "$HERE/../lib/ui.sh"
+
+HELPER=${DEXDISPLAY_HELPER:-$HERE/lib/wfd-advertise}  # the root part (Wi-Fi Direct)
+PLAYER=${DEXDISPLAY_PLAYER:-$HERE/lib/wfd-player.py}  # the window (Miracast stream + input)
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/dexdisplay
+LOG="$CACHE/dexdisplay.log"
+PROFILE=dexdisplay  # the unsaved NetworkManager connection to the phone
+# Wi-Fi Display info NetworkManager sends while it connects (a display, RTSP port 7236)
+IES=00:00:06:00:11:1c:44:01:2c
+
+usage() {
+  cat <<EOF
+${BOLD}dexdisplay${RESET}: your laptop as a Wireless DeX display 📺
+
+  dexdisplay            Wait for the phone. On it: Quick settings → ${BOLD}DeX${RESET}
+                        → pick this laptop. Ctrl+C or closing the window stops.
+  dexdisplay -n NAME    The name the phone lists (default: this computer's name)
+  dexdisplay --check    Check that everything it needs is installed
+
+It asks for your password once: Wi-Fi Direct settings need administrator rights.
+Your normal Wi-Fi stays connected.
+EOF
+}
+
+NAME="" CHECK_ONLY=""
+while (($#)); do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    -n|--name) [[ -n ${2:-} ]] || die "-n needs a name"; NAME=$2; shift ;;
+    --check) CHECK_ONLY=1 ;;
+    *) usage >&2; die "Unknown option: $1" ;;
+  esac
+  shift
+done
+NAME=${NAME:-$(hostname -s 2>/dev/null || echo Linux)}
+
+# ------------------------------------------------------------------ what it needs
+p2p_state() { # state of NetworkManager's Wi-Fi Direct device (empty: there is none)
+  nmcli -t -f TYPE,STATE device 2>/dev/null | awk -F: '$1 == "wifi-p2p" { print $2; exit }'
+}
+
+check_needs() {
+  local cmd missing=() state
+  for cmd in nmcli gdbus iw sudo python3; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  ((${#missing[@]} == 0)) || die "Missing: ${missing[*]}"
+  state=$(p2p_state)
+  case $state in
+    "") die "This laptop's Wi-Fi can't do Wi-Fi Direct (NetworkManager shows no Wi-Fi Direct device)." ;;
+    unavailable|unmanaged)
+      oops "NetworkManager's Wi-Fi Direct device is $state."
+      hint "Turn Wi-Fi off and on, then run dexdisplay again."
+      exit 1 ;;
+  esac
+  if ! missing_parts=$("$PLAYER" --check 2>&1); then
+    oops "The DeX window needs a few things:"
+    sed 's/^/  - /' <<<"$missing_parts" >&2
+    hint "On Fedora: sudo dnf install python3-gobject gtk4 gstreamer1-plugin-gtk4 gstreamer1-plugins-bad-free"
+    exit 1
+  fi
+}
+
+check_needs
+if [[ -n $CHECK_ONLY ]]; then
+  ok "Everything dexdisplay needs is here (Wi-Fi Direct: $(p2p_state))."
+  exit 0
+fi
+
+# ------------------------------------------------------------------ run
+title "dexdisplay" "your laptop as a Wireless DeX display"
+mkdir -p "$CACHE"
+: >"$LOG"
+say "Wi-Fi Direct needs administrator rights for a moment."
+sudo -v || die "No administrator rights, so phones can't see this laptop."
+
+# Everything reports to one pipe: the helper's lines as they are, the window's lines
+# with a PLAYER prefix. Opened read-write so it never reaches end-of-file.
+FIFO="$CACHE/events.$$"
+rm -f "$FIFO"
+mkfifo -m 600 "$FIFO"
+exec 5<>"$FIFO"
+rm -f "$FIFO"
+
+HELPER_PID="" PLAYER_PID="" PHONE="phone" CONNECTED_AT=0
+connect_phone() { # mac: NetworkManager connects (it removes Wi-Fi Direct links it didn't make)
+  nmcli connection delete "$PROFILE" >/dev/null 2>&1 || true
+  if ! nmcli connection add type wifi-p2p con-name "$PROFILE" save no autoconnect no \
+    wifi-p2p.peer "$1" wifi-p2p.wfd-ies "$IES" ipv6.method disabled >>"$LOG" 2>&1; then
+    echo "WARN NetworkManager couldn't prepare the connection" >&5
+  elif ! nmcli --wait 45 connection up "$PROFILE" >>"$LOG" 2>&1; then
+    echo "WARN The Wi-Fi Direct connection didn't come up. Pick the laptop on the phone again." >&5
+  fi
+}
+drop_link() {
+  nmcli connection down "$PROFILE" >/dev/null 2>&1 || true
+  nmcli connection delete "$PROFILE" >/dev/null 2>&1 || true
+}
+stop_player() {
+  if [[ -n $PLAYER_PID ]]; then kill "$PLAYER_PID" 2>/dev/null || true; fi
+  PLAYER_PID=""
+}
+cleanup() {
+  spin_stop
+  stop_player
+  drop_link
+  # The helper undoes its settings and stops by itself once this process is gone
+  if [[ -n $HELPER_PID ]]; then sudo -n kill "$HELPER_PID" 2>/dev/null || true; fi
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+sudo -n "$HELPER" --owner $$ --name "$NAME" >&5 2>>"$LOG" &
+HELPER_PID=$!
+
+keyboard_layout() { # the desktop's first keyboard layout (it, us, de, …)
+  gsettings get org.gnome.desktop.input-sources sources 2>/dev/null |
+    grep -o "'xkb', '[^']*'" | head -1 | cut -d"'" -f4 || true
+}
+
+while :; do
+  if ! IFS= read -r -t 2 line <&5; then
+    if ! kill -0 "$HELPER_PID" 2>/dev/null; then
+      spin_stop
+      oops "The Wi-Fi Direct helper stopped (details: $LOG)."
+      exit 1
+    fi
+    if ((CONNECTED_AT && SECONDS - CONNECTED_AT > 40)); then # the phone waits about 30 s
+      CONNECTED_AT=0
+      spin_stop
+      warn "The phone didn't start sending. Pick ${NAME} on the phone again."
+      stop_player
+      drop_link
+    fi
+    continue
+  fi
+  case $line in
+    "READY "*)
+      ok "Ready. On the phone: Quick settings → ${BOLD}DeX${RESET} → ${BOLD}${line#READY }${RESET}"
+      hint "Smart View (screen mirroring) works too. Ctrl+C stops."
+      notify "dexdisplay" "Ready: pick ${line#READY } in DeX on your phone"
+      ;;
+    "REQUEST "*)
+      read -r _ mac PHONE <<<"$line"
+      PHONE=${PHONE:-phone}
+      spin_start "Connecting to ${PHONE}…"
+      connect_phone "$mac" &
+      ;;
+    "CONNECTED "*)
+      read -r _ _ _ _ src <<<"$line"
+      if [[ $src != *.*.*.* ]]; then
+        spin_stop
+        warn "Connected, but the phone gave no address. Pick ${NAME} on the phone again."
+        drop_link
+        continue
+      fi
+      spin_start "Waiting for ${PHONE} to start DeX…"
+      stop_player
+      "$PLAYER" "$src" --title "${PHONE} · DeX" > >(sed -u 's/^/PLAYER /' >&5) 2>>"$LOG" &
+      PLAYER_PID=$!
+      CONNECTED_AT=$SECONDS
+      ;;
+    "PLAYER PLAYING")
+      CONNECTED_AT=0
+      spin_stop
+      ok "${PHONE} is showing DeX in the window. F11: full screen."
+      layout=$(keyboard_layout)
+      hint "Wrong letters when typing? On the phone: Settings → General management →"
+      hint "Physical keyboard, and pick the same layout as this laptop${layout:+ ($layout)}."
+      sound complete
+      notify "dexdisplay" "${PHONE} is showing DeX"
+      ;;
+    "PLAYER CLOSED window closed")
+      spin_stop
+      say "Window closed."
+      exit 0
+      ;;
+    "PLAYER CLOSED "*)
+      CONNECTED_AT=0
+      spin_stop
+      say "DeX ended (${line#PLAYER CLOSED }). Pick ${NAME} on the phone to start again."
+      PLAYER_PID=""
+      drop_link
+      ;;
+    "DISCONNECTED")
+      spin_stop
+      stop_player
+      drop_link
+      ;;
+    "WARN "*)
+      spin_stop
+      warn "${line#WARN }"
+      ;;
+    "ERROR "*)
+      spin_stop
+      oops "${line#ERROR }"
+      sound dialog-error
+      ;;
+  esac
+done

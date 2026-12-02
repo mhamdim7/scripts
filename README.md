@@ -1,6 +1,6 @@
 # scripts
 
-Small, friendly command-line tools for Linux, grouped by topic. Each one is a plain bash script with colors, sounds and desktop notifications, and none needs root.
+Small, friendly command-line tools for Linux, grouped by topic. Each one is a plain bash script with colors, sounds and desktop notifications. Only `dexdisplay` asks for root, and only for the Wi-Fi Direct settings.
 
 | Topic | Command | What it does |
 |---|---|---|
@@ -8,6 +8,7 @@ Small, friendly command-line tools for Linux, grouped by topic. Each one is a pl
 | | `adbpair` | Pair a phone for wireless debugging by scanning a QR code in the terminal 📡 |
 | | `adbconnect` | Find your paired phones on the Wi-Fi and connect 📶 |
 | | `adbmirror` | A phone app, or the phone's whole desktop, in its own resizable window 🪟 |
+| [dex](dex/) | `dexdisplay` | Your laptop as a Wireless DeX display for a Samsung phone 📺 |
 
 ## Install
 
@@ -20,7 +21,7 @@ cd ~/scripts
 
 The commands are links back into this folder, so `git pull` updates them. `./uninstall.sh` removes the links again.
 
-Each topic's README lists what it needs. For example, [adb/](adb/) needs adb (Android Studio or `android-tools`).
+Each topic's README lists what it needs. For example, [adb/](adb/) needs adb (Android Studio or `android-tools`). [dex/](dex/) needs sudo once per run, for the Wi-Fi Direct settings.
 
 ## Layout
 
