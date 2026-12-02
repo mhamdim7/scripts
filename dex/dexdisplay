@@ -63,7 +63,7 @@ check_needs() {
   esac
   if ! missing_parts=$("$PLAYER" --check 2>&1); then
     oops "The DeX window needs a few things:"
-    sed 's/^/  - /' <<<"$missing_parts" >&2
+    while IFS= read -r part; do printf '  - %s\n' "$part"; done <<<"$missing_parts" >&2
     hint "On Fedora: sudo dnf install python3-gobject gtk4 gstreamer1-plugin-gtk4 gstreamer1-plugins-bad-free"
     exit 1
   fi

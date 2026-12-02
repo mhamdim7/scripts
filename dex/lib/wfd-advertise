@@ -42,7 +42,7 @@ pget() { gcall --object-path "$1" --method $PROPS.Get "$2" "$3"; }
 pset() { gcall --object-path "$1" --method $PROPS.Set "$2" "$3" "$4" >/dev/null; }
 hexip() { # "[byte 0xc0, 0xa8, 0x31, 0x01]" → 192.168.49.1
   local b=() x
-  for x in $(grep -o '0x[0-9a-f]*' <<<"$1"); do b+=($((x))); done
+  while read -r x; do b+=($((x))); done < <(grep -o '0x[0-9a-f]*' <<<"$1")
   ((${#b[@]} == 4)) && printf '%d.%d.%d.%d\n' "${b[@]}"
 }
 mac_of() { # a12b3c4d5e6f → a1:2b:3c:4d:5e:6f
