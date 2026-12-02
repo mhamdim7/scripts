@@ -8,6 +8,7 @@ Small commands for working with Android phones from the terminal. They use Andro
 | `adbpair` | Pair a phone for wireless debugging by scanning a QR code in the terminal. No Android Studio needed. |
 | `adbconnect` | Find your paired phones on the Wi-Fi and connect. Also moves a USB phone to Wi-Fi. |
 | `adbmirror` | One app in its own resizable window. The app re-lays itself out as you resize it. |
+| `adbemu` | Open an Android emulator in its own window, without Android Studio. Moves one out of Studio's Running Devices panel, apps still open. |
 
 Every command has `--help`.
 
@@ -84,9 +85,29 @@ adbmirror notes -- --no-audio --always-on-top   # anything after -- goes to scrc
 - **Black window?** Apps that protect their screen (FLAG_SECURE: streaming, banking, DRM video) are shown black by Android in every mirror; adbmirror tells you when that's the case.
 - **Security:** a paired computer can use the phone's apps through these windows without the PIN, the same full access any adb-paired computer has. Pair only your own computers, and keep them locked.
 
+## adbemu
+
+```bash
+adbemu               # pick one of your emulators and open it in its own window
+adbemu fold          # by name (part of the name is enough: phone, fold, pixel…)
+adbemu --list        # your emulators and where each one is running
+adbemu fold --cold   # start fresh instead of where you left off
+adbemu --launchers   # add them to the app grid (and dock), one click each
+```
+
+**Already running inside Android Studio?** `adbemu NAME` moves it out: it closes the emulator in the Running Devices panel and reopens it in its own window. Quick Boot saves its state on the way, so your apps are still open, exactly as you left them. Android Studio keeps working with it; Run deploys to the standalone window.
+
+**Good to know:**
+- **Touchscreen:** taps and swipes on the window reach the emulator as touches.
+- **No Android Studio needed:** it uses the emulator from the SDK (`~/Android/Sdk/emulator`, or `$ANDROID_HOME`). Emulators are made in Android Studio → Device Manager; re-run `adbemu --launchers` after adding one.
+- **Always standalone:** to make Android Studio itself open emulators in their own window, untick Settings → Tools → Emulator → *Launch in the Running Devices tool window*.
+- **Memory:** each emulator takes a few GB of RAM, and its Quick Boot snapshot takes about as much disk space.
+
 ## Files
 
 - Commands: this folder, linked into `~/.local/bin` by `./install.sh adb` from the repo root.
+- App-grid launchers from `adbemu --launchers`: `~/.local/share/applications/adbemu-*.desktop` (`adbemu --no-launchers` removes them)
+- Emulator logs: `~/.cache/adbtools/adbemu-*.log`
 - Remembered phones: `~/.config/adbtools/devices.tsv`
 - Shapes picked per app: `~/.config/adbtools/app-shapes.tsv`
 - App names per phone (refreshed daily, and when a name isn't found): `~/.cache/adbtools/apps-*.tsv`

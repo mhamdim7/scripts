@@ -8,6 +8,7 @@ Small, friendly command-line tools for Linux, grouped by topic. Each one is a pl
 | | `adbpair` | Pair a phone for wireless debugging by scanning a QR code in the terminal 📡 |
 | | `adbconnect` | Find your paired phones on the Wi-Fi and connect 📶 |
 | | `adbmirror` | A phone app, or the phone's whole desktop, in its own resizable window 🪟 |
+| | `adbemu` | Your Android emulators in their own window, even pulled out of Android Studio 📱 |
 | [dex](dex/) | `dexdisplay` | Your laptop as a Wireless DeX display for a Samsung phone 📺 |
 
 ## Install

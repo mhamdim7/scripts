@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# adbemu: open an Android emulator in its own window, no Android Studio needed. 📱
+# If Android Studio is already running it inside its Running Devices panel, adbemu
+# closes it there (Quick Boot saves its state) and reopens it in its own window,
+# with your apps still open.
+set -euo pipefail
+APP_NAME="adbemu"
+# shellcheck source=lib/adbtools.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/adbtools.sh"
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+
+usage() {
+  cat <<EOF
+${BOLD}adbemu${RESET}: open an Android emulator in its own window, no Android Studio needed 📱
+
+Usage: adbemu [options] [NAME]
+
+  ${BOLD}NAME${RESET}               Which emulator (part of its name is enough: phone, fold).
+                     Without it, adbemu asks. If Android Studio is already running
+                     it in its Running Devices panel, it moves to its own window
+                     with your apps still open.
+  -l, --list         Your emulators and where each one is running
+      --cold         Start fresh instead of where you left off (cold boot)
+      --launchers    Add every emulator to the app grid, so you can open it with a click
+      --no-launchers Take those app-grid entries away again
+  -q, --quiet        No sounds, no notifications
+  -h, --help         This help
+EOF
+}
+
+SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}
+EMULATOR=${EMULATOR:-$SDK/emulator/emulator}
+AVD_HOME=${ANDROID_AVD_HOME:-${ANDROID_USER_HOME:-$HOME/.android}/avd}
+# Every running emulator describes itself here (pid_<pid>.ini: AVD, ports, ...)
+RUNNING_DIR=${ADBEMU_RUNNING_DIR:-${XDG_RUNTIME_DIR:-/run/user/$UID}/avd/running}
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+
+QUERY="" ACTION=open COLD=0
+while (($#)); do
+  case $1 in
+    -l|--list) ACTION=list ;;
+    --cold) COLD=1 ;;
+    --launchers) ACTION=launchers ;;
+    --no-launchers) ACTION=no-launchers ;;
+    -q|--quiet) QUIET=1 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) usage >&2; die "Unknown option: $1" ;;
+    *) [[ -z $QUERY ]] || die "One emulator at a time, please."; QUERY=$1 ;;
+  esac
+  shift
+done
+
+[[ -x $EMULATOR ]] || die "No Android emulator at $EMULATOR. Install it in Android Studio → SDK Manager → SDK Tools → Android Emulator."
+
+# ------------------------------------------------------------------ emulators
+list_avds() { # AVD ids, one per line
+  "$EMULATOR" -list-avds 2>/dev/null | command grep -E '^[A-Za-z0-9._-]+$' || true
+}
+
+avd_name() { # id -> its name in Android Studio ("Pixel Fold")
+  local dir name=""
+  dir=$(sed -n 's/^path=//p' "$AVD_HOME/$1.ini" 2>/dev/null | head -n1)
+  [[ -n $dir ]] && name=$(sed -n 's/^avd\.ini\.displayname=//p' "$dir/config.ini" 2>/dev/null | head -n1)
+  printf '%s' "${name:-${1//_/ }}"
+}
+
+# Running emulators, one per line: id <TAB> pid <TAB> console port <TAB> window|hidden
+# "hidden" = no window of its own: inside Android Studio's Running Devices panel
+# (-qt-hide-window) or headless (-no-window).
+running() {
+  local f pid id port where
+  for f in "$RUNNING_DIR"/pid_*.ini; do
+    [[ -f $f ]] || continue
+    pid=${f##*/pid_}
+    pid=${pid%.ini}
+    kill -0 "$pid" 2>/dev/null || continue # left behind by a crash
+    id=$(sed -n 's/^avd\.id=//p' "$f" | head -n1)
+    port=$(sed -n 's/^port\.serial=//p' "$f" | head -n1)
+    where=window
+    if tr '\0' '\n' 2>/dev/null <"/proc/$pid/cmdline" | command grep -qxE -- '-qt-hide-window|-no-window'; then
+      where=hidden
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$id" "$pid" "$port" "$where"
+  done
+}
+
+instance_of() { # id -> sets PID PORT WHERE (empty when it isn't running)
+  PID="" PORT="" WHERE=""
+  local line
+  line=$(running | awk -F'\t' -v id="$1" '$1 == id' | head -n1)
+  [[ -n $line ]] && IFS=$'\t' read -r _ PID PORT WHERE <<<"$line"
+  return 0
+}
+
+where_label() { # window|hidden|"" -> words
+  case $1 in
+    window) printf 'open in its own window' ;;
+    hidden) printf 'open inside Android Studio' ;;
+    *) printf 'not running' ;;
+  esac
+}
+
+pick_avd() { # [part of a name] -> sets AVD
+  local q=${1,,} id i pick
+  local -a all=() hits=() labels=() rows=()
+  mapfile -t all < <(list_avds)
+  ((${#all[@]})) || die "You have no emulators yet. Make one in Android Studio → Device Manager."
+  for id in "${all[@]}"; do
+    if [[ -z $q || ${id,,} == *"$q"* || $(avd_name "$id" | tr '[:upper:]' '[:lower:]') == *"$q"* ]]; then
+      hits+=("$id")
+    fi
+  done
+  if ((${#hits[@]} == 0)); then
+    oops "No emulator matches \"$1\". You have:"
+    for id in "${all[@]}"; do hint "$(avd_name "$id")"; done
+    exit 1
+  fi
+  if ((${#hits[@]} == 1)); then
+    AVD=${hits[0]}
+    return
+  fi
+  for id in "${hits[@]}"; do
+    instance_of "$id"
+    labels+=("$(avd_name "$id")${WHERE:+  ${DIM}($(where_label "$WHERE"))${RESET}}")
+    rows+=("$id" "$(avd_name "$id")" "$(where_label "$WHERE")")
+  done
+  if has_tty; then
+    i=$(choose "Which emulator?" "${labels[@]}") || die "No emulator picked."
+    AVD=${hits[i - 1]}
+  elif command -v zenity >/dev/null 2>&1 && [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; then
+    pick=$(zenity --list --title="Open an emulator" --text="Which emulator?" \
+      --column=id --column=Emulator --column=Now --hide-column=1 --print-column=1 \
+      --width=420 --height=260 "${rows[@]}" 2>/dev/null) || exit 0
+    [[ -n $pick ]] || exit 0
+    AVD=$pick
+  else
+    die "Several emulators match. Say which one, e.g.:  adbemu $(avd_name "${hits[0]}" | awk '{ print tolower($NF) }')"
+  fi
+}
+
+# ------------------------------------------------------------------ actions
+show_list() {
+  local id
+  title "📱 Emulators" "adbemu NAME opens one (part of the name is enough)"
+  while read -r id; do
+    instance_of "$id"
+    printf '  %s%-24s%s %s%s%s\n' "$BOLD" "$(avd_name "$id")" "$RESET" "$DIM" "$(where_label "$WHERE")" "$RESET"
+  done < <(list_avds)
+  say ""
+}
+
+close_hidden() { # name: saves (Quick Boot) and closes the emulator in PID/PORT
+  local name=$1 t
+  spin_start "Closing ${name} in Android Studio (saving where you are)…"
+  adb -s "emulator-$PORT" emu kill >/dev/null 2>&1 || kill -TERM "$PID" 2>/dev/null || true
+  for ((t = 0; t < 240; t++)); do # up to 2 minutes: saving a big snapshot takes a while
+    if ! kill -0 "$PID" 2>/dev/null; then
+      spin_stop
+      ok "Closed ${name} in Android Studio"
+      return 0
+    fi
+    sleep 0.5
+  done
+  die "${name} is still running in Android Studio. Close it there (Running Devices → ✕) and run adbemu again."
+}
+
+start_window() { # id name
+  local id=$1 name=$2 log t booted=0
+  local -a args=(-avd "$id")
+  ((COLD)) && args+=(-no-snapshot-load)
+  mkdir -p "$ADBTOOLS_CACHE"
+  log="$ADBTOOLS_CACHE/adbemu-$id.log"
+  PID="" PORT="" WHERE="" # forget the copy that ran in Android Studio
+  spin_start "Opening ${name}…"
+  setsid -f "$EMULATOR" "${args[@]}" >"$log" 2>&1 </dev/null
+  for ((t = 0; t < 360; t++)); do # up to 3 minutes (a cold boot is slow)
+    [[ -z $PID ]] && instance_of "$id"
+    if [[ -n $PID ]]; then
+      if ! kill -0 "$PID" 2>/dev/null; then
+        spin_stop
+        oops "${name} closed right after starting. The last lines of its log:"
+        tail -n 8 "$log" | sed 's/^/    /' >&2
+        exit 1
+      fi
+      if [[ $(adb -s "emulator-$PORT" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; then
+        booted=1
+        break
+      fi
+    elif ((t == 60)) && ! pgrep -f -- "-avd $id\$|-avd $id " >/dev/null; then
+      spin_stop
+      oops "${name} didn't start. The last lines of its log:"
+      tail -n 8 "$log" | sed 's/^/    /' >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+  spin_stop
+  if ((booted)); then
+    ok "${name} is ready ${DIM}(emulator-$PORT)${RESET}"
+  else
+    warn "${name} is open but Android is still starting. Give it a moment."
+  fi
+  hint "log: $log"
+}
+
+open_avd() {
+  local name moved=0
+  pick_avd "$QUERY"
+  name=$(avd_name "$AVD")
+  instance_of "$AVD"
+  case $WHERE in
+    window)
+      ok "${name} is already open in its own window."
+      hint "Can't find it? It may be behind other windows or on another workspace."
+      notify "📱 ${name} is already open" "It's in its own window." phone
+      return 0
+      ;;
+    hidden)
+      close_hidden "$name"
+      moved=1
+      ;;
+  esac
+  start_window "$AVD" "$name"
+  sound complete
+  if ((moved)); then
+    notify "📱 ${name} has its own window now" "Moved out of Android Studio. Your apps are still open." phone
+  else
+    notify "📱 ${name} is open" "" phone
+  fi
+}
+
+make_launchers() {
+  local id name file cmd n=0
+  cmd=$(command -v adbemu 2>/dev/null || printf '%s' "$SELF")
+  mkdir -p "$APPS_DIR"
+  while read -r id; do
+    name=$(avd_name "$id")
+    file="$APPS_DIR/adbemu-$id.desktop"
+    cat >"$file" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+GenericName=Android emulator
+Comment=Open the $name emulator in its own window (adbemu)
+Exec=$cmd $id
+Icon=phone
+Terminal=false
+Categories=Development;
+Keywords=android;emulator;avd;adbemu;
+EOF
+    ok "$name  ${DIM}(app grid)${RESET}"
+    n=$((n + 1))
+  done < <(list_avds)
+  ((n)) || die "You have no emulators yet. Make one in Android Studio → Device Manager."
+  hint "Search for them in Activities, or drag them to your dock. Re-run after adding emulators."
+}
+
+remove_launchers() {
+  local f n=0
+  for f in "$APPS_DIR"/adbemu-*.desktop; do
+    [[ -f $f ]] || continue
+    rm -f "$f"
+    n=$((n + 1))
+  done
+  ok "Removed $n launcher(s)."
+}
+
+case $ACTION in
+  list) show_list ;;
+  launchers) make_launchers ;;
+  no-launchers) remove_launchers ;;
+  open) open_avd ;;
+esac
