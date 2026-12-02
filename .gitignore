@@ -1,0 +1,3 @@
+# Python bytecode caches (dex/lib/wfd-player.py, tests)
+__pycache__/
+*.pyc
