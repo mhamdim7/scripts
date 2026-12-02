@@ -235,11 +235,17 @@ unset MOCK_USB ADBMIRROR_IDLE_SECONDS
 # ---------------------------------------------------------------- install / uninstall
 printf '\ninstall.sh / uninstall.sh\n'
 export BIN_DIR="$TMP/bin"
+# Count the commands the way install.sh finds them, so adding one needs no test change
+COMMANDS=0
+for dir in "$ROOT"/*/; do
+  case $(basename "$dir") in lib|tests|docs) continue ;; esac
+  for f in "$dir"*; do [[ -f $f && -x $f ]] && COMMANDS=$((COMMANDS + 1)); done
+done
 run "$ROOT/install.sh"
-expect "links every command" 0 "Linked 4 command(s)"
+expect "links every command ($COMMANDS)" 0 "Linked $COMMANDS command(s)"
 check "adbsnap link points into the repo" test "$(readlink -f "$BIN_DIR/adbsnap")" = "$A/adbsnap"
 run "$ROOT/uninstall.sh"
-expect "removes the links again" 0 "Removed 4 link(s)"
+expect "removes the links again" 0 "Removed $COMMANDS link(s)"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))
